@@ -12,18 +12,20 @@
 //   Обёртки IIFE ('use strict' / (function() { ... })();) не включены —
 //   общий скоуп сборки.
 // ЕДИНСТВЕННОЕ изменение против монолита (DI-адаптация, согласована):
-//   - downloadXLSX: buildXlsxWorkbook(deduped, imageCache)
-//     → buildXlsxWorkbook(deduped, imageCache, ExcelJS),
+//   - downloadXLSX: buildXlsxWorkbook(orders, imageCache)
+//     → buildXlsxWorkbook(orders, imageCache, ExcelJS),
 //     где ExcelJS — глобал платформы (userscript: @require;
 //     extension: lib/exceljs.min.js в manifest).
 //   Прямых обращений к new ExcelJS.Workbook() в UI-секции НЕТ
 //   (workbook создаётся только в ядре buildXlsxWorkbook).
+// v9.43 (26–27.11.2026): кнопки собирают заказы через collectOrdersWithArchive
+//   = активная вкладка + архив «Завершённые» за последний месяц.
 // Зависимости: ядро (escapeHtml, parseOrders, dedupeOrders,
 //   enrichOrdersWithProducts, formatTSV, fetchWithTimeout,
-//   detectImageType, Diagnostics, SCRIPT_VERSION); платформа
-//   (copyToClipboard, ExcelJS); DOM.
-// Объявляет: showPreview, showProgress, showToast, copyOrders,
-//   downloadXLSX, buildDiagnosticsMarkdown, exportDiagnostics,
+//   fetchArchiveOrders, detectImageType, Diagnostics, SCRIPT_VERSION);
+//   платформа (copyToClipboard, ExcelJS); DOM.
+// Объявляет: showPreview, showProgress, showToast, collectOrdersWithArchive,
+//   copyOrders, downloadXLSX, buildDiagnosticsMarkdown, exportDiagnostics,
 //   addButton, init (+ внутренние helper'ы orderTotalStr, fetchImage).
 // ============================================================
 
@@ -73,7 +75,7 @@
             // ВСЕ подставляемые значения экранируем (XSS: <img onerror=...> в orderNumber/названии/цене)
             html += `<tr>
                 <td>
-                    <small><b>${escapeHtml(o.orderNumber || (o._partial ? 'б/н' : ''))}</b></small>
+                    <small><b>${escapeHtml(o.orderNumber)}</b></small>
                     ${previewName ? `<span class="product-name">${escapeHtml(previewName)}</span>` : ''}
                     ${moreCount > 0 ? `<span style="color:#999;font-size:11px;">+${escapeHtml(moreCount)} товаров</span>` : ''}
                 </td>
@@ -184,6 +186,32 @@
         }, 5000);
     }
 
+    // ============================================================
+    // 11b. СБОР ЗАКАЗОВ: активная вкладка + архив «Завершённые» (за месяц)
+    // ============================================================
+    // parseOrders() читает только ОТКРЫТУЮ вкладку. Чтобы в отчёт попали и
+    // завершённые заказы, отдельно подгружаем архивную вкладку
+    // (?selectedTab=archive) и оставляем заказы за последний месяц
+    // (filterOrdersByMonth). Оба списка объединяем и дедуплицируем.
+    // Никогда не бросает исключение: если архив не загрузился — возвращаем
+    // только активные заказы.
+    async function collectOrdersWithArchive(statusCb) {
+        const active = parseOrders();
+        let archive = [];
+        try {
+            if (statusCb) statusCb('⏳ Загружаю завершённые заказы...');
+            archive = await fetchArchiveOrders();
+        } catch(e) {
+            console.warn('[Ozon Copier] Не удалось загрузить архив:', e);
+            archive = [];
+        }
+        const merged = dedupeOrders([...active, ...archive]);
+        if (archive.length > 0) {
+            console.log(`[Ozon Copier] Архив «Завершённые» (за месяц): +${archive.length} заказов`);
+        }
+        return { orders: merged, activeCount: active.length, archiveCount: archive.length };
+    }
+
     async function copyOrders() {
         const btn = document.querySelector('.ozon-copy-btn');
         if (!btn) return;
@@ -192,17 +220,13 @@
         btn.innerHTML = '⏳ Анализирую...';
 
         try {
-            // Шаг 1: Парсим заказы из DOM
-            const orders = parseOrders();
+            // Шаг 1: Парсим заказы активной вкладки + архив «Завершённые» (месяц).
+            const collected = await collectOrdersWithArchive(
+                (msg) => { btn.innerHTML = msg; }
+            );
+            const orders = collected.orders;
 
-            // Шаг 1.5: Дедупликация — Ozon может показывать один заказ в нескольких карточках
-            // (разные отправления). Оставляем только первое вхождение каждого orderNumber.
-            const deduped = dedupeOrders(orders);
-            if (deduped.length < orders.length) {
-                console.log(`[Ozon Copier] Удалено дублей: ${orders.length - deduped.length}`);
-            }
-
-            if (deduped.length === 0) {
+            if (orders.length === 0) {
                 btn.classList.remove('ozon-copy-btn--loading');
                 btn.classList.add('ozon-copy-btn--error');
                 btn.innerHTML = '❌ Не найдено';
@@ -215,33 +239,33 @@
             }
 
             // Шаг 2: Подгружаем товары с ценами
-            btn.innerHTML = `⏳ Загружаю товары (0/${deduped.length})...`;
+            btn.innerHTML = `⏳ Загружаю товары (0/${orders.length})...`;
 
-            await enrichOrdersWithProducts(deduped, (current, total) => {
+            await enrichOrdersWithProducts(orders, (current, total) => {
                 btn.innerHTML = `⏳ Загружаю товары (${current}/${total})...`;
                 showProgress(current, total);
             });
 
             // Шаг 3: Итоговый предпросмотр
-            showPreview(deduped);
+            showPreview(orders);
 
             // Предупреждение о заказах, детали которых не удалось загрузить (таймаут/HTTP)
-            const failedCount = deduped.filter(o => o.error).length;
+            const failedCount = orders.filter(o => o.error).length;
             if (failedCount > 0) {
                 showToast(`⚠️ ${failedCount} ${failedCount === 1 ? 'заказ' : 'заказов'} не удалось загрузить (таймаут/сеть)`, 'error');
             }
 
             // Шаг 4: Форматируем и копируем
-            const tsv = formatTSV(deduped);
-            const ok = await copyToClipboard(tsv);
+            const tsv = formatTSV(orders);
+            const ok = copyToClipboard(tsv);
 
             if (ok) {
                 btn.classList.remove('ozon-copy-btn--loading');
                 btn.classList.add('ozon-copy-btn--success');
-                const totalItems = deduped.reduce((s, o) => s + ((o.items && o.items.length) || 0), 0);
-                btn.innerHTML = `✅ ${deduped.length} заказов, ${totalItems} товаров`;
+                const totalItems = orders.reduce((s, o) => s + ((o.items && o.items.length) || 0), 0);
+                btn.innerHTML = `✅ ${orders.length} заказов, ${totalItems} товаров`;
 
-                showToast(`✅ Скопировано: ${deduped.length} заказов, ${totalItems} товаров\n📋 Вставьте: Ctrl+V`, 'success');
+                showToast(`✅ Скопировано: ${orders.length} заказов, ${totalItems} товаров\n📋 Вставьте: Ctrl+V`, 'success');
 
                 setTimeout(() => {
                     btn.classList.remove('ozon-copy-btn--success');
@@ -275,16 +299,13 @@
         btn.innerHTML = '⏳ Анализирую...';
 
         try {
-            // Шаг 1: Парсим заказы из DOM
-            const orders = parseOrders();
+            // Шаг 1: Парсим заказы активной вкладки + архив «Завершённые» (месяц).
+            const collected = await collectOrdersWithArchive(
+                (msg) => { btn.innerHTML = msg; }
+            );
+            const orders = collected.orders;
 
-            // Дедупликация
-            const deduped = dedupeOrders(orders);
-            if (deduped.length < orders.length) {
-                console.log(`[Ozon Copier] Удалено дублей: ${orders.length - deduped.length}`);
-            }
-
-            if (deduped.length === 0) {
+            if (orders.length === 0) {
                 showToast('❌ Заказы не найдены', 'error');
                 btn.style.opacity = '1';
                 btn.style.pointerEvents = 'auto';
@@ -293,20 +314,20 @@
             }
 
             // Шаг 2: Подгружаем товары
-            btn.innerHTML = `⏳ Загружаю товары (0/${deduped.length})...`;
-            await enrichOrdersWithProducts(deduped, (current, total) => {
+            btn.innerHTML = `⏳ Загружаю товары (0/${orders.length})...`;
+            await enrichOrdersWithProducts(orders, (current, total) => {
                 btn.innerHTML = `⏳ Загружаю товары (${current}/${total})...`;
                 showProgress(current, total);
             });
 
-            const totalItems = deduped.reduce((s, o) => s + ((o.items && o.items.length) || 0), 0);
+            const totalItems = orders.reduce((s, o) => s + ((o.items && o.items.length) || 0), 0);
 
             // Шаг 3: Скачиваем картинки (параллельно, до 4 одновременно)
             btn.innerHTML = '🖼 Скачиваю фото...';
             const imageCache = new Map(); // url -> { buffer, extension }
             const allPics = [];
 
-            deduped.forEach(o => {
+            orders.forEach(o => {
                 if (o.items) {
                     o.items.forEach(item => {
                         if (item.picture) allPics.push(item.picture);
@@ -364,7 +385,7 @@
                 return;
             }
 
-            const workbook = buildXlsxWorkbook(deduped, imageCache, ExcelJS);
+            const workbook = buildXlsxWorkbook(orders, imageCache, ExcelJS);
 
             // Шаг 5: Сохраняем и скачиваем
             btn.innerHTML = '💾 Сохраняю...';
@@ -382,7 +403,7 @@
             btn.style.opacity = '1';
             btn.style.pointerEvents = 'auto';
             btn.innerHTML = '📥 XLSX с фото';
-            showToast(`✅ Скачан XLSX: ${deduped.length} заказов, ${totalItems} товаров, ${uniquePics.length} фото`, 'success');
+            showToast(`✅ Скачан XLSX: ${orders.length} заказов, ${totalItems} товаров, ${uniquePics.length} фото`, 'success');
 
         } catch(err) {
             console.error('[Ozon Copier] XLSX error:', err);
@@ -411,12 +432,42 @@
         Diagnostics.reset();
 
         try {
-            // Шаг 1: Парсим заказы из DOM (с включённым логированием)
+            // Шаг 1: Парсим заказы активной вкладки + архив «Завершённые» (месяц).
             btn.innerHTML = '⏳ Парсинг карточек...';
-            const orders = parseOrders();
+            const collected = await collectOrdersWithArchive(
+                (msg) => { btn.innerHTML = msg; }
+            );
+            const deduped = collected.orders;
 
-            // Дедупликация (как в copyOrders/downloadXLSX)
-            const deduped = dedupeOrders(orders);
+            // v9.43: снимок схемы активной вкладки (ordersV2) — для дистанционной
+            // диагностики. Даёт видеть реальные пути полей даже когда заказы не парсятся.
+            try {
+                const stateEl = document.querySelector('[id*="state-orderList"]');
+                if (stateEl) {
+                    const raw = stateEl.getAttribute('data-state') || '';
+                    try {
+                        const j = JSON.parse(raw);
+                        if (Array.isArray(j && j.ordersV2)) Diagnostics.logSchemaNote('active', j.ordersV2);
+                    } catch(e) { Diagnostics.logError('', 'exportDiagnostics.activeSchema', raw.slice(0, 300), e); }
+                }
+            } catch(e) { Diagnostics.logError('', 'exportDiagnostics.activeSchema', '', e); }
+
+            // v9.43: авто-диагноз — сводка для секции 2 отчёта.
+            const _activeOrders = deduped.filter(o => !o._fromArchive).length;
+            const _archiveOrders = collected.archiveCount;
+            const _errs = Diagnostics.errors;
+            Diagnostics.reportSummary = {
+                activeOrders: _activeOrders,
+                archiveOrders: _archiveOrders,
+                totalOrders: deduped.length,
+                orderNumberFail: _errs.filter(e => e.stage === 'parseOrder.orderNumber').length,
+                pickupPointFail: _errs.filter(e => /pickupPoint/i.test(e.stage)).length,
+                fallbackAmountFail: _errs.filter(e => /fallbackAmount/i.test(e.stage)).length,
+                fetchErrors: _errs.filter(e => /fetchOrderDetails/.test(e.stage)).length,
+                archiveFetchError: _errs.filter(e => /fetchOrdersFromTab/.test(e.stage)).length
+                    ? `${_errs.filter(e => /fetchOrdersFromTab/.test(e.stage)).length} ошибок (см. секцию 5)`
+                    : ''
+            };
 
             if (deduped.length === 0) {
                 // Даже если заказы не найдены — всё равно формируем отчёт
@@ -434,7 +485,7 @@
 
                 // Пробуем найти все ссылки на заказы и их родительскую иерархию
                 try {
-                    const orderLinks = document.querySelectorAll('a[href*="/my/orderdetails/?order="], a[href*="/my/orderdetails/?orderNumber="]');
+                    const orderLinks = document.querySelectorAll('a[href*="/my/orderdetails"], a[href*="orderNumber="], a[href*="order="]');
                     const linkHints = [];
                     orderLinks.forEach((a, i) => {
                         if (i >= 10) return;
@@ -451,7 +502,7 @@
                             textSample: (a.textContent || '').trim().slice(0, 100)
                         });
                     });
-                    Diagnostics.logParseResult('[orderList]', 'order/orderNumber links parent chains',
+                    Diagnostics.logParseResult('[orderList]', 'a[href*="orderdetails"] parent chains',
                         'all order links with parent hierarchy', JSON.stringify(linkHints, null, 2));
                 } catch(e) {
                     Diagnostics.logError('', 'exportDiagnostics.orderLinks', '', e);
@@ -606,7 +657,7 @@
         const btn = document.createElement('button');
         btn.className = 'ozon-copy-btn';
         btn.innerHTML = '📋 Копировать заказы';
-        btn.title = 'Скопировать все заказы на этой странице в буфер обмена для Яндекс Таблицы';
+        btn.title = 'Скопировать заказы (актуальные + завершённые за последний месяц) в буфер обмена для Яндекс Таблицы';
         btn.addEventListener('click', copyOrders);
         document.body.appendChild(btn);
 
@@ -659,9 +710,9 @@
 
         const observer = new MutationObserver(() => {
             // v9.10: отслеживаем новые селекторы карточек заказов
-            const hasCards = document.querySelector('SECTION.d9w_11')
-                || document.querySelector('.w9d_11')
-                || document.querySelector('a[href*="/my/orderdetails/?order="], a[href*="/my/orderdetails/?orderNumber="]');
+            const hasCards = document.querySelector('section[data-widget="orderList"]')
+                || document.querySelector('a[href*="/my/orderdetails"]')
+                || document.querySelector('a[href*="orderNumber="]');
             // Флаг-дедупликация: если кнопки уже добавлены — addButton не вызываем.
             // НЕ используем disconnect(): после disconnect кнопки пропадут при SPA-переходах.
             if (!document.querySelector('.ozon-copy-btn') && hasCards) {

@@ -49,6 +49,10 @@
         // Новое: пробы DOM-селекторов и снимки страницы orderdetails
         domProbes: [],
         orderDetailsSnapshots: [],
+        // v9.43: схемы ordersV2 (активная вкладка / архив) — для дистанционной диагностики
+        schemaNotes: [],
+        // v9.43: сводка отчёта (activeOrders/archiveOrders/ошибки) → авто-диагноз
+        reportSummary: null,
 
         /** Сброс накопленных данных перед новым запуском. */
         reset() {
@@ -58,6 +62,8 @@
             this.imageLogs = [];
             this.domProbes = [];
             this.orderDetailsSnapshots = [];
+            this.schemaNotes = [];
+            this.reportSummary = null;
         },
 
         /** Зафиксировать ошибку на любом этапе обработки заказа. */
@@ -147,6 +153,16 @@
             };
         },
 
+        /** Снимок схемы ordersV2 для дистанционной диагностики (ключи/пути заказа). */
+        logSchemaNote(scope, ordersV2) {
+            if (!this.enabled) return;
+            this.schemaNotes.push({
+                timestamp: new Date().toISOString(),
+                scope: scope || '',
+                rows: describeOrderSchema(ordersV2)
+            });
+        },
+
         /** Привести произвольное значение к строке без обрезки. */
         _toString(value) {
             if (value == null) return '';
@@ -154,6 +170,86 @@
             try { return JSON.stringify(value); } catch (e) { return String(value); }
         }
     };
+
+    // ------------------------------------------------------------
+    // ЧИСТАЯ функция: схема первого заказа ordersV2 (для дистанционной
+    // диагностики по одному отчёту от другого пользователя).
+    // Возвращает массив строк «путь → тип/значение» — где реально лежат
+    // номер заказа, адрес ПВЗ, окно доставки, статус, товары, оплата, сумма.
+    // Помогает быстро понять, какая именно схема Ozon у пользователя, и
+    // какие пути парсера нужно добавить, даже без его DOM.
+    // ------------------------------------------------------------
+    function describeOrderSchema(ordersV2) {
+        if (!Array.isArray(ordersV2) || ordersV2.length === 0) return [];
+        const o = ordersV2[0] || {};
+        const lb = o.leftBlock || {};
+        const rb = o.rightBlock || {};
+        const prods = (rb.products && rb.products.products) || [];
+        const p0 = prods[0] || {};
+        const lite = (v) => {
+            if (v == null) return '(нет)';
+            if (typeof v === 'string') return JSON.stringify(v.slice(0, 80));
+            if (typeof v !== 'object') return String(v);
+            try { return JSON.stringify(v).slice(0, 120); } catch (e) { return '[object]'; }
+        };
+        const rows = [];
+        const add = (path, val) => rows.push(`${path} → ${lite(val)}`);
+
+        // Номер заказа: реальные кандидаты во всех известных местах
+        add('leftBlock.common.action.link', lb.common && lb.common.action && lb.common.action.link);
+        add('leftBlock.textIcon.common.action.link', lb.textIcon && lb.textIcon.common && lb.textIcon.common.action && lb.textIcon.common.action.link);
+        add('leftBlock.textIcon.badge.common.action.link', lb.textIcon && lb.textIcon.badge && lb.textIcon.badge.common && lb.textIcon.badge.common.action && lb.textIcon.badge.common.action.link);
+        add('rightBlock.products.common.action.link', rb.products && rb.products.common && rb.products.common.action && rb.products.common.action.link);
+        add('rightBlock.products.products[0].image.productMedia.common.action.link',
+            p0.image && p0.image.productMedia && p0.image.productMedia.common && p0.image.productMedia.common.action && p0.image.productMedia.common.action.link);
+        add('common.action.link', o.common && o.common.action && o.common.action.link);
+        add('(номер, извлечённый парсером)', extractOrderNumber(JSON.stringify(o)));
+
+        // Статус / дата заказа / окно доставки / адрес
+        add('leftBlock.textIcon.text.text (статус)', lb.textIcon && lb.textIcon.text && lb.textIcon.text.text);
+        add('leftBlock.title.text (адрес в старой схеме)', lb.title && lb.title.text);
+        add('leftBlock.subtitle.text (адрес в схеме 27.11.2026)', lb.subtitle && lb.subtitle.text);
+        add('leftBlock.cellList.cells.length (старая сумма)', (lb.cellList && lb.cellList.cells && lb.cellList.cells.length));
+        add('parseRussianDate(statusText)', parseRussianDate((lb.textIcon && lb.textIcon.text && lb.textIcon.text.text) || ''));
+        add('parseDeliveryDate(statusText)', parseDeliveryDate((lb.textIcon && lb.textIcon.text && lb.textIcon.text.text) || ''));
+        add('parseDeliveryDate(subtitle)', parseDeliveryDate((lb.subtitle && lb.subtitle.text) || ''));
+
+        // Товары
+        add('rightBlock.products.products.length', prods.length);
+        add('products[0].title.name.text', p0.title && p0.title.name && p0.title.name.text);
+        add('products[0].price.price[0].text', p0.price && p0.price.price && p0.price.price[0] && p0.price.price[0].text);
+        add('products[0].badgeStatus.text (оплата)', p0.badgeStatus && p0.badgeStatus.text);
+        add('products[0].image.badge.text (кол-во «N шт»)', p0.image && p0.image.badge && p0.image.badge.text);
+        add('products[0].image.productMedia.image.url (фото)',
+            p0.image && p0.image.productMedia && p0.image.productMedia.image && p0.image.productMedia.image.url);
+
+        // Ключи верхнего уровня (что вообще есть у заказа)
+        add('leftBlock keys', Object.keys(lb));
+        add('rightBlock keys', Object.keys(rb));
+        add('order keys', Object.keys(o));
+        return rows;
+    }
+
+    // ------------------------------------------------------------
+    // ЧИСТАЯ функция: авто-вердикт по одной строке-статусу.
+    // Возвращает «✅ …» или «❌ …» с коротким пояснением — чтобы в отчёте
+    // сразу было видно, что сломалось, без чтения всего файла.
+    // ------------------------------------------------------------
+    function diagnoseReport(summary) {
+        const s = summary || {};
+        const problems = [];
+        if (!s.activeOrders) problems.push('на активной вкладке не найдено ни одного заказа');
+        if (s.orderNumberFail) problems.push(`не извлекается номер заказа (${s.orderNumberFail} карточек)`);
+        if (s.archiveFetchError) problems.push(`ошибка загрузки архива «Завершённые»: ${s.archiveFetchError}`);
+        if (s.pickupPointFail) problems.push(`не извлекается адрес ПВЗ (${s.pickupPointFail})`);
+        if (s.fallbackAmountFail) problems.push(`не извлекается сумма заказа (${s.fallbackAmountFail})`);
+        if (s.fetchErrors) problems.push(`ошибки загрузки деталей заказов: ${s.fetchErrors}`);
+        if (problems.length === 0) {
+            return ['✅ Критичных проблем не обнаружено.',
+                `Активных заказов: ${s.activeOrders || 0}, из архива (месяц): ${s.archiveOrders || 0}, всего в отчёте: ${s.totalOrders || 0}.`];
+        }
+        return ['❌ Обнаружены проблемы:'].concat(problems.map(p => '- ' + p));
+    }
 
     // ============================================================
     // 12b. ДИАГНОСТИЧЕСКИЙ ЭКСПОРТ В MARKDOWN (один файл, все секции)
@@ -167,7 +263,9 @@
     //   5. Ошибки         — агрегированный лог ошибок/предупреждений
     //   6. Сырые данные   — cardHTML, stateOrderList JSON, shipmentWidgets JSON (полностью)
     //   7. Снимки orderdetails — полный HTML страниц деталей заказов
+    //   7. Снимки orderdetails — полный HTML страниц деталей заказов
     //   8. Фото           — лог загрузки и вставки изображений
+    //   9. Схема ordersV2 — реальные пути полей (для дистанционной диагностики)
     // ============================================================
 
     // ------------------------------------------------------------
@@ -213,15 +311,26 @@
         // === 2. Итоги (сводка) ===
         L(`## 2. 📊 Итоги сбора`);
         L('');
+        if (state.reportSummary) {
+            L('### 🩺 Авто-диагноз (что сломалось)');
+            L('');
+            for (const line of diagnoseReport(state.reportSummary)) L(line);
+            L('');
+        }
         L('| Метрика | Значение |');
         L('|---|---|');
         L(`| Найдено заказов (после дедупликации) | ${deduped.length} |`);
+        if (state.reportSummary) {
+            L(`| — из них с активной вкладки | ${state.reportSummary.activeOrders || 0} |`);
+            L(`| — из архива «Завершённые» (месяц) | ${state.reportSummary.archiveOrders || 0} |`);
+        }
         L(`| Всего ошибок | ${state.errors.length} |`);
         L(`| parse-результатов (diff) | ${state.parseResults.length} |`);
         L(`| сырых снимков orderlist | ${state.rawSnapshots.length} |`);
         L(`| снимков orderdetails | ${state.orderDetailsSnapshots.length} |`);
         L(`| DOM-проб | ${state.domProbes.length} |`);
         L(`| записей о фото | ${state.imageLogs.length} |`);
+        L(`| снимков схемы JSON | ${(state.schemaNotes || []).length} |`);
         L('');
 
         // Краткая сводка по заказам (как их видит скрипт)
@@ -433,6 +542,29 @@
                 const err = (il.error || '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
                 const res = il.result === 'CACHED' ? '✅ CACHED' : '❌ ' + (il.result || '');
                 L(`| ${i + 1} | ${il.timestamp} | ${url} | ${il.httpStatus} | ${il.bytes} | ${res} | ${err} |`);
+            });
+        }
+        L('');
+        L('---');
+        L('');
+
+        // === 9. Схема ordersV2 (для дистанционной диагностики) ===
+        L(`## 9. 🧬 Схема JSON ordersV2 (где реально лежат поля)`);
+        L('');
+        L('Этот раздел — ключ для дистанционной отладки по одному отчёту: здесь видно,');
+        L('по каким путям в JSON Ozon реально лежат номер заказа, адрес ПВЗ, окно');
+        L('доставки, статус, товары, оплата и сумма — для активной вкладки и для архива.');
+        L('');
+        if (!state.schemaNotes || state.schemaNotes.length === 0) {
+            L('_Схемы ordersV2 не зафиксированы (возможно, вкладка пуста или fetch не удался)._');
+        } else {
+            state.schemaNotes.forEach(note => {
+                L(`### scope: \`${note.scope}\``);
+                L('');
+                L('```');
+                (note.rows || []).forEach(r => L(String(r)));
+                L('```');
+                L('');
             });
         }
         L('');

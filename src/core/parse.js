@@ -16,24 +16,6 @@
 //   parseOrdersV2JSON, parseOrdersFromStateJSON, parseOrders.
 // ============================================================
     // ============================================================
-    // Извлекает номер заказа из ссылок Ozon обоих форматов:
-    //   ?order=58957649-0614       (старый)
-    //   ?orderNumber=58957649-0614 (актуальный)
-    // Никогда не бросает исключение: битая/неподходящая ссылка → ''.
-    function extractOrderNumberFromLink(link) {
-        if (!link) return '';
-        try {
-            const s = String(link);
-            const match = s.match(/[?&](?:orderNumber|order)=([^&#]+)/i);
-            if (!match) return '';
-            const value = decodeURIComponent(match[1]);
-            const number = value.match(/^\d+(?:-\d+)*/);
-            return number ? number[0] : '';
-        } catch(e) {
-            return '';
-        }
-    }
-
     // 5. ПАРСИНГ КАРТОЧКИ ЗАКАЗА
     // ============================================================
     function parseOrder(card) {
@@ -43,9 +25,9 @@
         // Диагностика: снимок сырых данных карточки (HTML + textContent)
         let _diagOrderNumber = '';
         try {
-            const _link = card.querySelector('a[href*="order="], a[href*="orderNumber="]');
+            const _link = card.querySelector('a[href*="orderdetails"]') || card.querySelector('a[href*="order"]');
             if (_link) {
-                _diagOrderNumber = extractOrderNumberFromLink(_link.href);
+                _diagOrderNumber = extractOrderNumber(_link.href || '');
             }
             if (!_diagOrderNumber) {
                 const _nm = text.match(/(\d{5,}[-–]?\d*)/);
@@ -57,10 +39,15 @@
         }
 
         // --- НОМЕР ЗАКАЗА ---
+        // Поддерживаем оба формата Ozon: новый ?orderNumber=… и старый ?order=…
         let orderNumber = '';
-        const link = card.querySelector('a[href*="order="], a[href*="orderNumber="]');
+        const link = card.querySelector('a[href*="orderdetails"]') || card.querySelector('a[href*="order"]');
         if (link) {
-            orderNumber = extractOrderNumberFromLink(link.href);
+            orderNumber = extractOrderNumber(link.href || '');
+        }
+        if (!orderNumber) {
+            // Fallback: точечный поиск номера прямо в HTML карточки
+            orderNumber = extractOrderNumber(html);
         }
         if (!orderNumber) {
             const numMatch = text.match(/(\d{5,}[-–]?\d*)/);
@@ -235,11 +222,31 @@
         // card = .w9d_11; адрес находится в соседнем .dx_11, а не внутри card.
         // Поднимаемся до общего родителя — .d9w_11 (контейнер заказа).
         let pickupPoint = '';
-        const orderContainer = card.closest('.d9w_11') || card.closest('.wd6_11') || card.parentElement?.parentElement || card;
+        // Контейнер заказа: класс хэша меняется (d9w_11 → d9w_12 → …), поэтому
+        // сначала структурный якорь (section[data-widget="orderList"] / [class*="d9w"]),
+        // и только потом старые хэши.
+        const orderContainer = card.closest('section[data-widget="orderList"]')
+            || card.closest('[class*="d9w"]')
+            || card.closest('.d9w_11')
+            || card.closest('.wd6_11')
+            || card.parentElement?.parentElement
+            || card;
         // 1) Полный адрес в одном элементе: "Пункт Ozon: Успенский пер., 30"
         const addrElFull = orderContainer.querySelector('.dx_11 .tsCompactControl500Medium');
         if (addrElFull && /пункт/i.test(addrElFull.textContent || '')) {
             pickupPoint = (addrElFull.textContent || '').trim().replace(/^(Пункт Ozon[:\s]*)/i, '');
+        }
+        // 1b) Структурный fallback под новую разметку (26.11.2026): ищем ЛЮБОЙ
+        //     короткий элемент с текстом «Пункт Ozon: …» внутри контейнера заказа.
+        if (!pickupPoint) {
+            const _addrCands = orderContainer.querySelectorAll('span, div');
+            for (const el of _addrCands) {
+                const t = (el.textContent || '').trim();
+                if (t.length > 0 && t.length < 160 && /^Пункт\s+Ozon[:\s]/i.test(t)) {
+                    pickupPoint = t.replace(/^Пункт\s+Ozon[:\s]*/i, '').trim();
+                    break;
+                }
+            }
         }
         // 2) Запасной: два соседних элемента — "Пункт Ozon •" + "Успенский пер., 30"
         if (!pickupPoint) {
@@ -493,15 +500,20 @@
             const linkCandidates = [
                 getPath(order, 'leftBlock.common.action.link', ''),
                 getPath(order, 'leftBlock.textIcon.common.action.link', ''),
+                getPath(order, 'leftBlock.textIcon.badge.common.action.link', ''),
                 getPath(order, 'leftBlock.title.common.action.link', ''),
                 getPath(order, 'rightBlock.products.common.action.link', ''),
+                getPath(order, 'rightBlock.products.products[0].image.productMedia.common.action.link', ''),
+                getPath(order, 'common.action.link', ''),
             ].filter(Boolean);
             for (const lnk of linkCandidates) {
                 const s = String(lnk);
-                // Путь 1: обычная редирект-ссылка (?order= или ?orderNumber=).
-                const linkedNumber = extractOrderNumberFromLink(s);
-                if (linkedNumber) { orderNumber = linkedNumber; break; }
-                // Путь 2: COMPOSER_ACTION с base64 data-параметром (мульти-отправление).
+                // Путь 1 (новый формат, с 26.11.2026): ?orderNumber=XXXXXXXX-XXXX
+                // Путь 2 (старый формат): ?order=XXXXXXXX-XXXX
+                // Оба покрывает extractOrderNumber (чистая, тестируемая).
+                const direct = extractOrderNumber(s);
+                if (direct) { orderNumber = direct; break; }
+                // Путь 3: COMPOSER_ACTION с base64 data-параметром (мульти-отправление).
                 // Чистая логика вынесена в extractComposerAction (тестируется в F3).
                 const composerNumber = extractComposerAction(s);
                 if (composerNumber) { orderNumber = composerNumber; break; }
@@ -540,25 +552,44 @@
             }
 
             // --- АДРЕС ПВЗ ---
-            // ЕДИНСТВЕННЫЙ источник адреса на orderlist — leftBlock.title.text
-            // (субтитл «Доставка в пункт выдачи» — НЕ адрес, не кандидат; см. Фазу D).
-            // Если title нет — адрес восстановится из orderdetails (detailsAddress, fetch.js),
-            // → B2 помечает это N/A (не FAIL), т.к. адрес не потерян, а перенесён в другой источник.
+            // Схема Ozon менялась несколько раз:
+            //   - до 08.2026: адрес лежал в leftBlock.title.text;
+            //   - с 26.11.2026: адрес переехал в leftBlock.subtitle.text
+            //     («Пункт Ozon: ул. …»), а в subtitle старой/промежуточной схемы
+            //     лежало окно доставки («Сегодня с 10:00 до 22:00»).
+            // Поэтому берём первый источник, который реально ПОХОЖ на адрес ПВЗ,
+            // а не просто непустой. Если адреса нет совсем — его восстановит
+            // orderdetails (detailsAddress, fetch.js), поле помечается N/A.
             const titleText = getPath(order, 'leftBlock.title.text', '');
+            const subtitleText = getPath(order, 'leftBlock.subtitle.text', '');
             let pickupPoint = '';
-            if (!/^доставк/i.test(titleText) && !/^пункт\s+выдачи/i.test(titleText)) {
-                pickupPoint = titleText.replace(/^Пункт\s+Ozon[:\s]*/i, '').trim();
+            for (const cand of [titleText, subtitleText]) {
+                if (!cand) continue;
+                const t = String(cand).trim();
+                if (!t) continue;
+                // Исключаем неадресные тексты: «Доставка в пункт выдачи», окна доставки.
+                if (/^доставк/i.test(t)) continue;
+                if (/^(сегодня|завтра|ожида|доставим|\d{1,2}\s*(?:[-–—]|до)\s*\d{1,2})/i.test(t)) continue;
+                const isAddr = /пункт\s+ozon/i.test(t)
+                    || /^пункт\s+выдачи/i.test(t)
+                    || /(?:^|[,\s])(?:ул\.|улица|переул|пер\.|просп|шоссе|д\.|к\.|стр\.|корпус)\s/i.test(t)
+                    || /(россия|москва|область|район|деревня|город)/i.test(t);
+                if (!isAddr) continue;
+                pickupPoint = t.replace(/^Пункт\s+Ozon[:\s]*/i, '').trim();
+                break;
             }
 
-            // --- ДАТА/ВРЕМЯ ВЫДАЧИ ---
-            const subtitleText = getPath(order, 'leftBlock.subtitle.text', '');
-            // 1) окно доставки (subtitle) → 2) старая схема (title) →
-            // 3) «Получен 30 июля» → фактическая дата получения (для доставленных OK, не N/A)
-            let cardDeliveryDate = parseDeliveryDate(subtitleText)
+            // --- ДАТА/ВРЕМЯ ВЫДАЧИ / ОКНО ДОСТАВКИ ---
+            // Приоритет источников (учитывает все схемы):
+            //   1) statusText: «Доставим завтра», «Доставим 14 – 25 декабря» (с 27.11.2026),
+            //      «Получен 8 августа» (доставленные);
+            //   2) subtitle: окно доставки «Сегодня с 10:00 до 22:00», «21 – 27 августа»;
+            //   3) title: старая схема могла хранить окно в title.
+            let cardDeliveryDate = parseDeliveryDate(statusText)
+                || parseDeliveryDate(subtitleText)
                 || parseDeliveryDate(titleText)
-                || parseRussianDate(statusText);
-            // 4) shipmentWidgets header («Ожидаемая дата: с 21 до 27 августа») —
-            //    обрабатывается в A3 (enrichOrdersWithProducts), здесь не дублировать
+                || parseRussianDate(statusText)
+                || parseRussianDate(subtitleText);
 
             // --- ТОВАРЫ (с фото, ценой, статусом оплаты) ---
             let items = [];
@@ -581,7 +612,8 @@
                     const itemPayment = extractProductPaymentStatus(p)
                         || extractPaymentStatusFromAny(p)
                         || '';
-                    // Количество
+                    // Количество: сначала структурные пути, затем плашка «N шт»
+                    // (в новой схеме 26.11.2026 количество приходит как image.badge.text = "2 шт")
                     let qty = '1';
                     try {
                         const rawQty = getPath(p, 'addToCartButton.action.quantity', null);
@@ -590,6 +622,13 @@
                             if (!isNaN(n) && n > 0) qty = String(n);
                         }
                     } catch(e) {}
+                    if (qty === '1') {
+                        const qtyBadge = getPath(p, 'image.badge.text', '')
+                            || getPath(p, 'badgeQuantity.text', '')
+                            || getPath(p, 'quantity.text', '');
+                        const qm = String(qtyBadge).match(/(\d+)\s*шт/i);
+                        if (qm) qty = qm[1];
+                    }
                     return {
                         name: getPath(p, 'title.name.text', ''),
                         price,
@@ -671,12 +710,13 @@
             }
 
             // --- УСЛОВИЯ N/A (B2) — вычисляются ДО возврата заказа ---
-            // pickupPoint: leftBlock.title отсутствует И subtitle = «Доставка в пункт выдачи».
-            // Адрес не потерян — восстановится из orderdetails (detailsAddress) на этапе enrich.
-            // Если fetch orderdetails упадёт — enrich добавит диагностическую запись (FAIL).
-            // Реальный subtitle — «Доставка в пункт выдачи» (буква «а» после «доставк»,
-            // поэтому [а-яё]* вместо \s+). Фиксирует N/A для новой схемы Ozon.
-            if (!pickupPoint && /^доставк[а-яё]*\s+в\s+пункт\s+выдачи/i.test(subtitleText)) {
+            // pickupPoint: адреса нет на orderlist (любая схема). Адрес не потерян —
+            // он восстановится из orderdetails (detailsAddress) на этапе enrich.
+            // Если fetch orderdetails упадёт — enrich перезапишет статус на FAIL (W-1).
+            // Современная схема (26–27.11.2026): адрес лежит в subtitle
+            // («Пункт Ozon: ул. …») и уже извлечён выше; если subtitle = «Доставка
+            // в пункт выдачи» — адреса на orderlist нет, это N/A (не FAIL).
+            if (!pickupPoint) {
                 _na.push('pickupPoint');
             }
             // paymentStatus: заказ доставлен И хотя бы один источник оплаты существует
@@ -795,11 +835,11 @@
                         'дата заказа не определена (statusText: ' + (order._statusText || '') + ')');
                 }
                 Diagnostics.logParseResult(order.orderNumber, 'JSON.orderNumber',
-                    'leftBlock.*.common.action.link → /order(Number)=/', order.orderNumber);
+                    'action.link → ?orderNumber= / ?order= / composerAction', order.orderNumber);
                 Diagnostics.logParseResult(order.orderNumber, 'JSON.deliveryStatus',
                     'leftBlock.textIcon.text.text → normalizeStatus', order.deliveryStatus);
                 Diagnostics.logParseResult(order.orderNumber, 'JSON.pickupPoint',
-                    'leftBlock.title.text', order.pickupPoint, na.includes('pickupPoint'));
+                    'leftBlock.title.text / leftBlock.subtitle.text', order.pickupPoint, na.includes('pickupPoint'));
                 Diagnostics.logParseResult(order.orderNumber, 'JSON.cardDeliveryDate',
                     'leftBlock.subtitle.text → parseDeliveryDate', order.cardDeliveryDate);
                 Diagnostics.logParseResult(order.orderNumber, 'JSON.itemsCount',
@@ -821,609 +861,98 @@
     // ============================================================
     // 6. ПАРСИНГ ВСЕХ ЗАКАЗОВ
     // ============================================================
-    // Стратегия (v9.18): JSON-first + объединение с видимыми DOM-карточками.
+    // Стратегия (v9.11): JSON-first + структурный DOM-fallback.
     //   1) JSON-first — извлекаем заказы из state-orderList.ordersV2.
     //      Не зависит от хэшей CSS-классов; работает всегда, когда
     //      Ozon рендерит страницу (а state-orderList рендерится всегда).
-    //   2) DOM — если JSON недоступен/пуст, ищем карточки в DOM.
+    //   2) DOM-fallback — если JSON недоступен/пуст, ищем карточки в DOM.
     //      Массив известных хэшей + структурный поиск по ссылкам → section.
-    //   3) Объединение — JSON отдаёт не все видимые карточки (например,
-    //      завершённый заказ в списке «Актуальные»: он есть в DOM, но
-    //      отсутствует в ordersV2). Такие карточки дочитываем из DOM и
-    //      добавляем к JSON-заказам, дедуплицируя по номеру.
-    function parseOrdersFromDom() {
-        // Массив известных хэшей контейнеров заказа (от новых к старым).
-        // Ozon периодически меняет суффикс: dw8_11 → d9w_11 → w9d_11 → ...
-        const CARD_SELECTORS = [
-            'SECTION.dw8_11',   // актуальная разметка (2026-07-30)
-            'SECTION.d9w_11',   // предыдущая (v9.10)
-            '.w9d_11',          // более старая (v9.8 / v9.9)
-            'section[class*="dw8"]',
-            'section[class*="d9w"]',
-            'section[class*="w9d"]',
-        ];
-        let cards = [];
-        for (const sel of CARD_SELECTORS) {
-            cards = document.querySelectorAll(sel);
-            if (cards.length > 0) break;
+    function parseOrders() {
+        // === Уровень 1: JSON-first ===
+        const jsonOrders = parseOrdersFromStateJSON();
+        if (jsonOrders.length > 0) {
+            return jsonOrders;
         }
-        // Скрытые вкладки («Завершённые») остаются в DOM рядом с «Актуальными».
-        // Берём только видимые карточки — иначе в экспорт попадают десятки
-        // чужих заказов и файл раздувается.
-        cards = Array.from(cards).filter(isElementVisible);
-        const hiddenSkipped = [];
-        const usedSelectors = cards.length > 0;
-        const containers = new Set(cards);
 
-        // Структурный поиск по ссылкам: нужен не только как fallback, но и
-        // как дополнение — карточка другого типа (например, завершённый заказ)
-        // может иметь иной хэш класса и не попасть под CARD_SELECTORS.
-        // Дубликаты не страшны: mergeOrdersByNumber отбросит повторные номера.
-        try {
+        // === Уровень 2: DOM-fallback (если JSON недоступен) ===
+        // Сначала — СТРУКТУРНЫЙ якорь (data-widget="orderList"), он не зависит от
+        // хэша класса. Затем — известные хэши контейнеров (от новых к старым):
+        // Ozon периодически меняет суффикс: dw8_11 → d9w_11 → w9d_11 → d9w_12 → ...
+        let cards = document.querySelectorAll('section[data-widget="orderList"] > div');
+        if (cards.length === 0) {
+            const CARD_SELECTORS = [
+                'section[data-widget="orderList"]', // структурный (не зависит от хэша)
+                'SECTION.d9w_12',   // актуальная разметка (2026-11-27)
+                'SECTION.dw8_11',   // актуальная разметка (2026-07-30)
+                'SECTION.d9w_11',   // предыдущая (v9.10)
+                '.w9d_11',          // более старая (v9.8 / v9.9)
+                'section[class*="dw8"]',
+                'section[class*="d9w"]',
+                'section[class*="w9d"]',
+            ];
+            for (const sel of CARD_SELECTORS) {
+                cards = document.querySelectorAll(sel);
+                if (cards.length > 0) break;
+            }
+        }
+
+        // Структурный fallback: ищем по ссылкам на orderdetails,
+        // поднимаемся до ближайшего <section> (НЕ привязываемся к хэшу класса).
+        // Поддерживаем ОБА формата ссылок: ?orderNumber=… (новый) и ?order=… (старый).
+        if (cards.length === 0) {
             const allLinks = document.querySelectorAll(
-                'a[href*="/my/orderdetails/?order="], ' +
-                'a[href*="/my/orderdetails/?orderNumber="], ' +
-                'a[href*="order="]'
+                'a[href*="/my/orderdetails"], a[href*="orderNumber="], a[href*="order="]'
             );
+            const seenContainers = new Set();
             allLinks.forEach(a => {
                 // Поднимаемся до блока заказа: section → [data-widget] → контейнер с хэш-суффиксом
                 const container = a.closest('section')
                     || a.closest('[data-widget]')
-                    || a.closest('[class*="_11"]');
-                if (!container) return;
-                if (!isElementVisible(container)) {
-                    hiddenSkipped.push(container);
-                    return;
-                }
-                containers.add(container);
+                    || a.closest('[class*="_11"]')
+                    || a.closest('[class*="_12"]');
+                if (container) seenContainers.add(container);
             });
-        } catch(e) {}
+            if (seenContainers.size > 0) {
+                cards = Array.from(seenContainers);
+                console.log(`[Ozon Copier] DOM-fallback (структурный): найдено ${cards.length} контейнеров по ссылкам`);
+            }
+        }
 
         // Последний fallback: старый контейнер .x3d_11
-        if (containers.size === 0) {
+        if (cards.length === 0) {
             const container = document.querySelector('.x3d_11');
-            if (container && isElementVisible(container)) {
+            if (container) {
                 const items = container.querySelectorAll(':scope > div');
-                if (items.length > 0) Array.from(items).forEach(el => {
-                    if (isElementVisible(el)) containers.add(el);
-                });
-            }
-        }
-
-        if (hiddenSkipped.length > 0) {
-            Diagnostics.logParseResult('', 'DOM.hiddenSkipped',
-                'скрытые карточки (другая вкладка) пропущены',
-                String(hiddenSkipped.length));
-        }
-
-        // Дедупликация внутри DOM: один и тот же номер мог быть извлечён
-        // из вложенного контейнера-родителя и из самой карточки.
-        const seen = new Set();
-        const orders = [];
-        Array.from(containers).forEach(el => {
-            const order = parseOrder(el);
-            if (!order) return;
-            const key = order.orderNumber || order._domKey || '';
-            if (!key || seen.has(key)) return;
-            seen.add(key);
-            orders.push(order);
-        });
-
-        // Плитки завершённых заказов без номера и без ссылки на детали.
-        // Ozon рендерит их на вкладке «Актуальные» отдельным виджетом.
-        // Сканируем страничный документ (unsafeWindow), иначе React-пропсы
-        // плитки не видны из песочницы userscript.
-        try {
-            const pageDoc = getPageDocument();
-            const tiles = Array.from(pageDoc.querySelectorAll('section[data-widget="orderList"]'));
-            tiles.forEach(el => {
-                if (!isElementVisible(el)) return;
-                const partial = parseNumberlessOrder(el);
-                if (!partial || seen.has(partial._domKey)) return;
-                seen.add(partial._domKey);
-                orders.push(partial);
-            });
-        } catch(e) {
-            Diagnostics.logError('', 'parseOrdersFromDom.tiles', '', e);
-        }
-
-        // Позиционный маппинг jsonPayment (ordersV2[oi] ↔ cards[oi]) валиден,
-        // только если контейнеры пришли ровно из CARD_SELECTORS без добавок.
-        const paymentGridSafe = usedSelectors && containers.size === cards.length;
-        return { orders, paymentGridSafe };
-    }
-
-    function isElementVisible(el) {
-        try {
-            if (!el || typeof el.getBoundingClientRect !== 'function') return true;
-            const rect = el.getBoundingClientRect();
-            return !!(rect && rect.width > 2 && rect.height > 2);
-        } catch(e) {
-            return true;
-        }
-    }
-
-    // Карточка завершённого заказа в списке «Актуальные» может быть
-    // плиткой без ссылки на orderdetails и без номера заказа: Ozon не
-    // отдаёт номер ни в DOM, ни в state-orderList. Плитка кликабельна,
-    // и ссылка на заказ лежит в JS-пропсах компонента (страница на Vue,
-    // поэтому основные ключи — __vueParentComponent / __vnode; React-ключи
-    // проверяем для совместимости). Достаём номер без клика.
-    function scanPropsForOrderLink(props, depth, budget) {
-        if (!props || depth > 6 || budget.left <= 0) return '';
-        const type = typeof props;
-        if (type === 'string') {
-            return extractOrderNumberFromLink(props);
-        }
-        if (type !== 'object') return '';
-        if (budget.seen.has(props)) return '';
-        budget.seen.add(props);
-
-        let keys;
-        try {
-            keys = Array.isArray(props) ? props.keys() : Object.keys(props);
-        } catch(e) {
-            return '';
-        }
-        for (const k of keys) {
-            if (budget.left <= 0) break;
-            if (k === 'stateNode' || k === 'return' || k === 'child' || k === 'sibling'
-                || k === 'alternate' || k === '_owner' || k === 'ref'
-                || k === 'parent' || k === 'appContext' || k === 'provides'
-                || k === 'root' || k === 'router' || k === 'store') continue;
-            budget.left--;
-            let v;
-            try { v = props[k]; } catch(e) { continue; }
-            if (typeof v === 'function') continue;
-            // Прямое поле с номером заказа (orderNumber / number / orderId …)
-            if (typeof v === 'string' && /^(order(number|id)?|number|posting(number)?|id)$/i.test(k)) {
-                const direct = v.match(/\d{5,}(?:-\d+)+/);
-                if (direct) return direct[0];
-            }
-            const found = scanPropsForOrderLink(v, depth + 1, budget);
-            if (found) return found;
-        }
-        return '';
-    }
-
-    // Документ страничного мира. Tampermonkey выполняет скрипт в песочнице,
-    // поэтому React-свойства DOM-узлов (__reactFiber$ / __reactProps$) из
-    // песочницы не видны — их нужно читать через unsafeWindow.document.
-    // В расширении unsafeWindow нет — используется обычный document.
-    function getPageDocument() {
-        try {
-            if (typeof unsafeWindow !== 'undefined' && unsafeWindow
-                && unsafeWindow.document && unsafeWindow.document !== document) {
-                return unsafeWindow.document;
-            }
-        } catch(e) {}
-        return document;
-    }
-
-    // Ищет номер заказа в React-пропсах самой плитки и ближайших родителей.
-    // Обход идёт только вверх по fiber.return (props компонентов-обёрток),
-    // поэтому в чужие карточки списка не попадает.
-    function findOrderNumberInReactProps(el) {
-        try {
-            let node = el;
-            for (let domDepth = 0; node && domDepth < 4; domDepth++, node = node.parentElement) {
-                let keys;
-                try { keys = Object.keys(node); } catch(e) { continue; }
-
-                const fiberKey = keys.find(k => k.startsWith('__reactFiber$')
-                    || k.startsWith('__reactInternalInstance$'));
-                if (fiberKey) {
-                    let fiber = node[fiberKey];
-                    for (let up = 0; fiber && up < 5; up++, fiber = fiber.return) {
-                        for (const pk of ['memoizedProps', 'pendingProps']) {
-                            const budget = { left: 400, seen: new Set() };
-                            const num = scanPropsForOrderLink(fiber[pk], 0, budget);
-                            if (num) return num;
+                if (items.length > 0) {
+                    const orders = Array.from(items).map(parseOrder).filter(Boolean);
+                    const paymentGrid = extractPaymentFromOrderListJSON(items.length);
+                    orders.forEach((o, oi) => {
+                        if (paymentGrid[oi] && paymentGrid[oi].length > 0) {
+                            o.jsonPayment = paymentGrid[oi];
+                            const unique = [...new Set(paymentGrid[oi].map(v => v.status))];
+                            if (unique.length === 1 && !o.paymentStatus) o.paymentStatus = unique[0];
                         }
-                    }
-                }
-
-                const propsKey = keys.find(k => k.startsWith('__reactProps$'));
-                if (propsKey) {
-                    const budget = { left: 400, seen: new Set() };
-                    const num = scanPropsForOrderLink(node[propsKey], 0, budget);
-                    if (num) return num;
+                    });
+                    return orders;
                 }
             }
-        } catch(e) {}
-        return '';
-    }
-
-    // Ищет номер заказа в Vue-инстансах плитки и ближайших родителей.
-    // Vue хранит инстанс компонента на его DOM-узле: __vueParentComponent
-    // (Vue 3), __vue__ (Vue 2), __vnode / _vnode. Смотрим props/ctx/setupState.
-    function findOrderNumberInVueProps(el) {
-        try {
-            let node = el;
-            for (let domDepth = 0; node && domDepth < 6; domDepth++, node = node.parentElement) {
-                let keys;
-                try { keys = Object.keys(node); } catch(e) { continue; }
-                const vueKeys = keys.filter(k => k.startsWith('__vue')
-                    || k === '_vnode' || k === '__vnode' || k === '__vue_app__');
-                for (const vk of vueKeys) {
-                    let inst;
-                    try { inst = node[vk]; } catch(e) { continue; }
-                    if (!inst || typeof inst !== 'object') continue;
-                    const roots = [
-                        inst, inst.props, inst.vnode, inst.ctx, inst.setupState,
-                        inst.data, inst.$props, inst.$data, inst.$
-                    ];
-                    for (const root of roots) {
-                        const budget = { left: 800, seen: new Set() };
-                        const num = scanPropsForOrderLink(root, 0, budget);
-                        if (num) return num;
-                    }
-                }
-            }
-        } catch(e) {}
-        return '';
-    }
-
-    function parseNumberlessOrder(card) {
-        try {
-            const statusEl = card.querySelector('.tsHeadline550Medium');
-            const statusRaw = (statusEl?.textContent || '').trim();
-            if (!statusRaw) return null;
-            // Только завершённые/отменённые/возвратные плитки
-            if (!/^(получен|доставлен|отменён|отменен|возврат)/i.test(statusRaw)) return null;
-            // Если внутри есть ссылка на детали — это обычная карточка,
-            // её обработает parseOrder (номер заказа извлекается из ссылки).
-            if (card.querySelector('a[href*="orderdetails"], a[href*="order="], a[href*="orderNumber="]')) {
-                return null;
-            }
-
-            const status = normalizeStatus(statusRaw);
-            const date = parseRussianDate(statusRaw);
-
-            // Номер заказа из JS-пропсов кликабельной плитки: сначала Vue
-            // (Ozon на Vue), затем React (совместимость).
-            const vueOrderNumber = findOrderNumberInVueProps(card);
-            const reactOrderNumber = vueOrderNumber ? '' : findOrderNumberInReactProps(card);
-            const propsOrderNumber = vueOrderNumber || reactOrderNumber;
-
-            // Фото товаров (плитка показывает только изображения и цены)
-            const pictures = [];
-            const seenPics = new Set();
-            card.querySelectorAll('img').forEach(img => {
-                const url = img.currentSrc || img.src || img.getAttribute('src') || '';
-                if (!url || seenPics.has(url)) return;
-                if (!/(ozone\.ru|ozon\.ru)/i.test(url)) return;
-                seenPics.add(url);
-                pictures.push(url);
-            });
-
-            // Цены из плитки: "200,04 ₽", "846,56 ₽", ...
-            const prices = [];
-            card.querySelectorAll('.tsHeadline400Small').forEach(el => {
-                const t = (el.textContent || '').trim();
-                if (!t.includes('₽')) return;
-                const p = parsePrice(t);
-                if (p) prices.push(p);
-            });
-
-            const items = pictures.map((picture, i) => ({
-                name: '',
-                price: prices[i] || '',
-                qty: '',
-                shipmentStatus: status,
-                deliveryDate: date,
-                paymentStatus: '',
-                picture
-            }));
-
-            let total = 0;
-            items.forEach(it => {
-                const n = parseFloat(String(it.price || '').replace(',', '.'));
-                if (!isNaN(n)) total += n;
-            });
-
-            const order = {
-                orderNumber: propsOrderNumber || '',
-                _domKey: 'tile:' + statusRaw + ':' + prices.join('|') + ':' + (pictures[0] || ''),
-                _partial: !propsOrderNumber,
-                _source: propsOrderNumber ? (vueOrderNumber ? 'dom-tile-vue' : 'dom-tile-react') : 'dom-tile',
-                date,
-                deliveryStatus: status,
-                items,
-                paymentStatus: '',
-                fallbackAmount: total > 0 ? formatAmount(total) : '',
-                pickupPoint: '',
-                cardDeliveryDate: date
-            };
-            if (propsOrderNumber) {
-                Diagnostics.logParseResult(propsOrderNumber,
-                    vueOrderNumber ? 'DOM.vueOrderNumber' : 'DOM.reactOrderNumber',
-                    vueOrderNumber
-                        ? 'кликабельная плитка: __vueParentComponent/__vnode → orderNumber'
-                        : 'кликабельная плитка: __reactFiber__/__reactProps__ → orderNumber',
-                    propsOrderNumber);
-            } else {
-                let hasReact = false;
-                let vueAt = -1;
-                try {
-                    hasReact = Object.keys(card).some(k => k.startsWith('__reactFiber$')
-                        || k.startsWith('__reactProps$') || k.startsWith('__reactInternalInstance$'));
-                    let n = card;
-                    for (let d = 0; n && d < 6; d++, n = n.parentElement) {
-                        if (Object.keys(n).some(k => k.startsWith('__vue') || k === '_vnode')) {
-                            vueAt = d;
-                            break;
-                        }
-                    }
-                } catch(e) {}
-                Diagnostics.logParseResult('', 'DOM.partialOrder',
-                    `плитка без № (React: ${hasReact ? 'есть' : 'нет'}; Vue: ${vueAt >= 0 ? 'есть, уровень ' + vueAt : 'нет'})`,
-                    `${order.deliveryStatus} ${order.date}, товаров: ${items.length}, сумма: ${order.fallbackAmount || '—'}`);
-            }
-            return order;
-        } catch(e) {
-            Diagnostics.logError('', 'parseNumberlessOrder', '', e);
-            return null;
+            console.warn('[Ozon Copier] Заказы не найдены ни в JSON, ни в DOM');
+            return [];
         }
-    }
 
-    // Собирает заказы из ВСЕХ state-* элементов страницы. Ozon может держать
-    // отдельные виджеты для разных блоков, а не только первый state-orderList.
-    // Ищем ordersV2 и любые объекты с leftBlock/rightBlock внутри data-state.
-    function harvestOrdersFromStates() {
-        const found = [];
-        try {
-            const els = document.querySelectorAll('[id^="state-"]');
-            els.forEach(el => {
-                let raw = '';
-                try { raw = el.getAttribute('data-state') || ''; } catch(e) { return; }
-                if (!raw || raw.length < 40) return;
-                if (raw.indexOf('orderdetails') < 0 && raw.indexOf('ordersV2') < 0) return;
-                let json;
-                try { json = JSON.parse(raw); } catch(e) { return; }
-
-                if (Array.isArray(json?.ordersV2)) {
-                    parseOrdersV2JSON(json.ordersV2).forEach(o => found.push(o));
+        const orders = Array.from(cards).map(parseOrder).filter(Boolean);
+        // Привязываем per-product статусы оплаты из глобального JSON
+        const paymentGrid = extractPaymentFromOrderListJSON(cards.length);
+        orders.forEach((o, oi) => {
+            // Если JSON дал per‑product статусы — кладём в order.jsonPayment
+            if (paymentGrid[oi] && paymentGrid[oi].length > 0) {
+                o.jsonPayment = paymentGrid[oi];
+                // Если все товары имеют один статус — используем как order-level, иначе order-level не трогаем
+                const unique = [...new Set(paymentGrid[oi].map(v => v.status))];
+                if (unique.length === 1 && !o.paymentStatus) {
+                    o.paymentStatus = unique[0];
                 }
-
-                const visited = new Set();
-                let budget = 2000;
-                const walk = (v, depth) => {
-                    if (budget <= 0 || depth > 12 || !v || typeof v !== 'object') return;
-                    if (visited.has(v)) return;
-                    visited.add(v);
-                    budget--;
-                    if (v.leftBlock && v.rightBlock) {
-                        try {
-                            parseOrdersV2JSON([v]).forEach(o => found.push(o));
-                        } catch(e) {}
-                    }
-                    const keys = Array.isArray(v) ? v.keys() : Object.keys(v);
-                    for (const k of keys) {
-                        try { walk(v[k], depth + 1); } catch(e) {}
-                    }
-                };
-                walk(json, 0);
-            });
-        } catch(e) {
-            Diagnostics.logError('', 'harvestOrdersFromStates', '', e);
-        }
-        return found;
-    }
-
-    // Собирает заказы из window.__NUXT__ (SSR-пейлоад Nuxt). Плитки
-    // завершённых заказов рендерятся сервером и не имеют Vue-инстанса на
-    // DOM-узле, но данные приходят в Nuxt-пейлоаде.
-    function harvestOrdersFromNuxt() {
-        const found = [];
-        try {
-            if (typeof window === 'undefined') return found;
-            const candidates = [window.__NUXT__, window.__INITIAL_STATE__, window.__APOLLO_STATE__];
-            candidates.forEach(root => {
-                if (!root || typeof root !== 'object') return;
-                const visited = new Set();
-                let budget = 12000;
-                const walk = (v, depth) => {
-                    if (budget <= 0 || depth > 16 || !v || typeof v !== 'object') return;
-                    if (visited.has(v)) return;
-                    visited.add(v);
-                    budget--;
-                    if (v.leftBlock && v.rightBlock) {
-                        try {
-                            parseOrdersV2JSON([v]).forEach(o => found.push(o));
-                        } catch(e) {}
-                    }
-                    const keys = Array.isArray(v) ? v.keys() : Object.keys(v);
-                    for (const k of keys) {
-                        try { walk(v[k], depth + 1); } catch(e) {}
-                    }
-                };
-                walk(root, 0);
-            });
-        } catch(e) {
-            Diagnostics.logError('', 'harvestOrdersFromNuxt', '', e);
-        }
-        return found;
-    }
-
-    function sumOrderItems(order) {
-        let total = 0;
-        (order.items || []).forEach(it => {
-            const n = parseFloat(String(it.price || '').replace(',', '.'));
-            if (!isNaN(n)) total += n;
+            }
         });
-        return total;
-    }
-
-    // Заполняет частичную плитку данными из state-* по совпадению даты
-    // (и ближайшей суммы). Ничего не кликает и не меняет страницу.
-    function fillPartialOrdersFromStates(domOrders, harvested) {
-        const used = new Set();
-        let matched = 0;
-        (domOrders || []).forEach(tile => {
-            if (!tile._partial) return;
-            const tileSum = sumOrderItems(tile);
-            let best = null;
-            let bestDiff = Infinity;
-            (harvested || []).forEach(h => {
-                if (!h.orderNumber || used.has(h.orderNumber)) return;
-                const hDate = h.cardDeliveryDate || h.date || '';
-                if (!hDate || hDate !== tile.date) return;
-                const diff = Math.abs(sumOrderItems(h) - tileSum);
-                if (diff < bestDiff) { best = h; bestDiff = diff; }
-            });
-            if (!best) return;
-            used.add(best.orderNumber);
-            matched++;
-
-            tile.orderNumber = best.orderNumber;
-            tile._partial = false;
-            tile._source = 'state-harvest';
-            tile.date = tile.date || best.date;
-            tile.deliveryStatus = best.deliveryStatus || tile.deliveryStatus;
-            tile.pickupPoint = best.pickupPoint || '';
-            tile.paymentStatus = best.paymentStatus || '';
-            tile.fallbackAmount = best.fallbackAmount || tile.fallbackAmount;
-            if (best.items && best.items.length > 0) {
-                tile.items = best.items.map(it => Object.assign({}, it));
-            }
-            Diagnostics.logParseResult(best.orderNumber, 'DOM.stateHarvest',
-                'state-*: совпадение плитки по дате + сумме',
-                `${best.orderNumber}, ${best.cardDeliveryDate || best.date}, сумма ${best.fallbackAmount || '—'}`);
-        });
-        return matched;
-    }
-
-    function logStateInventory(partialDate) {
-        if (!Diagnostics.enabled) return;
-        try {
-            const inventory = [];
-            document.querySelectorAll('[id^="state-"]').forEach(el => {
-                if (inventory.length >= 25) return;
-                let raw = '';
-                try { raw = el.getAttribute('data-state') || ''; } catch(e) { return; }
-                if (!raw || raw.length < 40) return;
-                const hasLink = raw.indexOf('orderdetails') >= 0;
-                if (!hasLink && raw.indexOf('ordersV2') < 0) return;
-                inventory.push({
-                    id: (el.id || '').slice(0, 80),
-                    widget: (el.getAttribute('data-widget') || '').slice(0, 40),
-                    length: raw.length,
-                    hasOrderLink: hasLink
-                });
-            });
-            Diagnostics.logParseResult('', 'DOM.stateInventory',
-                'state-* с orderdetails/ordersV2 (id, widget, длина, есть ссылка)',
-                JSON.stringify(inventory));
-            Diagnostics.logParseResult('', 'DOM.partialDate', 'дата частичной плитки', partialDate || '');
-            let nuxtInfo = 'нет';
-            try {
-                if (typeof window !== 'undefined' && window.__NUXT__ && typeof window.__NUXT__ === 'object') {
-                    nuxtInfo = JSON.stringify(Object.keys(window.__NUXT__).slice(0, 20));
-                }
-            } catch(e) { nuxtInfo = 'ошибка чтения'; }
-            Diagnostics.logParseResult('', 'DOM.nuxtKeys', 'window.__NUXT__ (верхний уровень)', nuxtInfo);
-
-            // Инвентарь Vue-инстансов: где вообще лежат компоненты
-            const vueSamples = [];
-            let vueCount = 0;
-            try {
-                const all = document.querySelectorAll('body *');
-                all.forEach(el => {
-                    let keys;
-                    try { keys = Object.keys(el); } catch(e) { return; }
-                    const hit = keys.filter(k => k === '__vue__' || k === '__vueParentComponent'
-                        || k === '__vnode' || k === '_vnode' || k === '__vue_app__');
-                    if (!hit.length) return;
-                    vueCount++;
-                    if (vueSamples.length < 10) {
-                        vueSamples.push({
-                            tag: el.tagName,
-                            id: (el.id || '').slice(0, 40),
-                            cls: (typeof el.className === 'string' ? el.className : '').slice(0, 60),
-                            keys: hit
-                        });
-                    }
-                });
-            } catch(e) {}
-            Diagnostics.logParseResult('', 'DOM.vueInventory',
-                'элементы с Vue-ключами (всего / примеры)',
-                JSON.stringify({ total: vueCount, samples: vueSamples }));
-        } catch(e) {
-            Diagnostics.logError('', 'logStateInventory', '', e);
-        }
-    }
-
-    // Дедупликация и объединение: JSON-заказы приоритетны, из DOM
-    // добавляются только те номера, которых в JSON нет. Порядок —
-    // сначала JSON (как на странице), затем DOM-карточки.
-    function mergeOrdersByNumber(jsonOrders, domOrders) {
-        const seen = new Set((jsonOrders || []).map(o => o.orderNumber || o._domKey || ''));
-        const extra = [];
-        (domOrders || []).forEach(o => {
-            const key = o.orderNumber || o._domKey || '';
-            if (!key || seen.has(key)) return;
-            seen.add(key);
-            extra.push(o);
-        });
-        return { merged: (jsonOrders || []).concat(extra), extra };
-    }
-
-    function parseOrders() {
-        // === Уровень 1: JSON-first ===
-        const jsonOrders = parseOrdersFromStateJSON();
-
-        // === Уровень 2: видимые карточки из DOM ===
-        const domResult = parseOrdersFromDom();
-        const domOrders = domResult.orders;
-
-        // === Уровень 3: сбор заказов из всех state-* элементов ===
-        // Сопоставляем «безымянные» плитки по дате и сумме. Без кликов.
-        try {
-            const harvested = harvestOrdersFromStates().concat(harvestOrdersFromNuxt());
-            if (harvested.length > 0) {
-                const matched = fillPartialOrdersFromStates(domOrders, harvested);
-                if (matched > 0) {
-                    console.log(`[Ozon Copier] state-*: сопоставлено плиток — ${matched}`);
-                }
-            }
-            if (domOrders.some(o => o._partial)) {
-                logStateInventory((domOrders.find(o => o._partial) || {}).date);
-            }
-        } catch(e) {
-            Diagnostics.logError('', 'parseOrders.harvest', '', e);
-        }
-
-        // Заказы, которых нет в ordersV2 (например, завершённый заказ
-        // в списке «Актуальные»), добавляем из DOM.
-        const { merged, extra } = mergeOrdersByNumber(jsonOrders, domOrders);
-
-        if (extra.length > 0) {
-            console.log(`[Ozon Copier] DOM дополнил JSON: ${extra.length} заказ(ов) — ` +
-                extra.map(o => o.orderNumber).join(', '));
-            Diagnostics.logParseResult('', 'DOM.extraOrders',
-                'карточки в DOM, отсутствующие в state-orderList.ordersV2',
-                extra.map(o => o.orderNumber).join(', '));
-        }
-
-        if (merged.length > 0) {
-            // Per-product статусы оплаты из JSON привязываются только в режиме
-            // чистого DOM-fallback (позиции карточек и ordersV2 совпадают).
-            if (jsonOrders.length === 0 && domResult.paymentGridSafe) {
-                const paymentGrid = extractPaymentFromOrderListJSON(merged.length);
-                merged.forEach((o, oi) => {
-                    if (paymentGrid[oi] && paymentGrid[oi].length > 0) {
-                        o.jsonPayment = paymentGrid[oi];
-                        const unique = [...new Set(paymentGrid[oi].map(v => v.status))];
-                        if (unique.length === 1 && !o.paymentStatus) {
-                            o.paymentStatus = unique[0];
-                        }
-                    }
-                });
-            }
-            return merged;
-        }
-
-        console.warn('[Ozon Copier] Заказы не найдены ни в JSON, ни в DOM');
-        return [];
+        return orders;
     }

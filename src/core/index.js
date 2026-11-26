@@ -15,6 +15,7 @@ module.exports = [
     'diagnostics',
     'parse',
     'fetch',
+    'archive',
     'export-tsv',
     'export-xlsx'
 ];

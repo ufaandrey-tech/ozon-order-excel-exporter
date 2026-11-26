@@ -46,7 +46,7 @@
             };
         });
 
-        // Ширина колонок (A: 14 — дата заказа, H: 50 — длинные адреса ПВЗ)
+        // Ширина колонок (A: 14 — дата заказа)
         ws.columns = [
             { width: 14 }, // A: Дата заказа
             { width: 20 }, // B: № Заказа
@@ -55,7 +55,7 @@
             { width: 22 }, // E: Кол-во
             { width: 13 }, // F: Сумма
             { width: 22 }, // G: Статус оплаты
-            { width: 50 }, // H: Пункт выдачи
+            { width: 28 }, // H: Пункт выдачи
             { width: 18 }, // I: Дата доставки (диапазоны 17–18.07.2026)
             { width: 18 }  // J: Фото
         ];
@@ -97,7 +97,7 @@
                     const n = parseFloat(v);
                     return isNaN(n) ? (item.price || '') : n;
                 })() : '';
-                const qtyNum = (rowCancelled || o._partial) ? '' : (() => {
+                const qtyNum = rowCancelled ? '' : (() => {
                     const n = parseInt(item.qty, 10);
                     return !isNaN(n) && n > 0 ? n : 1;
                 })();
@@ -111,11 +111,10 @@
 
                 // safeCell защищает строковые ячейки от формульной инъекции
                 // (= + - @ в начале). Числовые qtyNum/price остаются числами.
-                // Дата и номер заказа — на КАЖДОЙ строке товара: иначе в
-                // многотоварных заказах строки 3+ выглядят «пустыми» и
-                // выпадают из автофильтра/сортировки.
-                ws.getCell(row, 1).value = safeCell(o.date); // A: Дата заказа
-                ws.getCell(row, 2).value = safeCell(o.orderNumber); // B: № Заказа
+                if (idx === 0) {
+                    ws.getCell(row, 1).value = safeCell(o.date); // A: Дата заказа
+                    ws.getCell(row, 2).value = safeCell(o.orderNumber); // B: № Заказа
+                }
 
                 ws.getCell(row, 3).value = safeCell(displayStatus); // C: Статус доставки
                 ws.getCell(row, 4).value = safeCell(name); // D: Товары

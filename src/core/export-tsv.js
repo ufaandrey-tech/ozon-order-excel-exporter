@@ -74,7 +74,7 @@
                 // очищаем «Кол-во», «Сумма» и «Статус оплаты».
                 const rowCancelled = isCancelled || displayStatus.includes('❌ Отменён');
                 const price = (hasItems && !rowCancelled) ? (item.price || '') : '';
-                const qty = rowCancelled ? '' : (item.qty === '' ? '' : (item.qty || '1'));
+                const qty = rowCancelled ? '' : (item.qty || '1');
                 const picture = item.picture || '';
                 // Дата доставки на КАЖДОЙ строке своего shipment (а не только idx===0)
                 const deliveryDateRaw = item.deliveryDate || o.cardDeliveryDate || '';
@@ -86,19 +86,33 @@
 
                 // safeCell защищает строковые ячейки от формульной инъекции
                 // (= + - @ в начале). Числовые qty/price и пустые — без изменений.
-                // Дата и номер заказа — на КАЖДОЙ строке товара (как в XLSX).
-                tsv += [
-                    safeCell(o.date), // A: Дата заказа
-                    safeCell(o.orderNumber), // B: № Заказа
-                    safeCell(displayStatus), // C: Статус доставки
-                    safeCell(name), // D: Товары
-                    qty, // E: Кол-во
-                    price, // F: Сумма
-                    safeCell(pay), // G: Статус оплаты (item-level)
-                    safeCell(o.pickupPoint), // H: Пункт выдачи
-                    safeCell(deliveryDate), // I: Дата доставки (по shipment)
-                    safeCell(picture) // J: Фото
-                ].join(sep) + '\n';
+                if (idx === 0) {
+                    tsv += [
+                        safeCell(o.date), // A: Дата заказа
+                        safeCell(o.orderNumber), // B: № Заказа
+                        safeCell(displayStatus), // C: Статус доставки
+                        safeCell(name), // D: Товары
+                        qty, // E: Кол-во
+                        price, // F: Сумма
+                        safeCell(pay), // G: Статус оплаты (item-level)
+                        safeCell(o.pickupPoint), // H: Пункт выдачи
+                        safeCell(deliveryDate), // I: Дата доставки (по shipment)
+                        safeCell(picture) // J: Фото
+                    ].join(sep) + '\n';
+                } else {
+                    tsv += [
+                        '',
+                        '',
+                        safeCell(displayStatus),
+                        safeCell(name),
+                        qty,
+                        price,
+                        safeCell(pay),
+                        safeCell(o.pickupPoint),
+                        safeCell(deliveryDate),
+                        safeCell(picture)
+                    ].join(sep) + '\n';
+                }
                 totalRows++;
             });
         });

@@ -45,18 +45,22 @@ const OUT_USERS = path.join(DIST_DIR, 'ozon-orders-copier.user.js');
 const OUT_EXT_JS = path.join(DIST_EXT_DIR, 'content.js');
 const OUT_MANIFEST = path.join(DIST_EXT_DIR, 'manifest.json');
 
-// Экспорты гарда (23 функции; группы задают переносы строк в гарде —
+// Экспорты гарда (27 функций; группы задают переносы строк в гарде —
 // порядок и состав фиксированы — см. src/ui/ui.js и ядро src/core/).
 // Фаза E: +parseOrdersV2JSON (чистое ядро), +formatAmount, +getPath
 // (утилиты), +createParseResult, +buildDiagnosticsMarkdown (диагностика),
 // +extractAddressFromDoc (E5 — тестируется через гард).
+// v9.43 (26–27.11.2026): +extractOrderNumber (новый формат orderNumber=),
+// +filterOrdersByMonth (архив «Завершённые» за последний месяц),
+// +describeOrderSchema, +diagnoseReport (дистанционная диагностика).
 const EXPORT_GROUPS = [
     ['yearForOrderMonth', 'yearForDeliveryMonth', 'parsePrice'],
     ['normalizeStatus', 'normalizePaymentStatus', 'parseRussianDate'],
     ['parseDeliveryDate', 'escapeHtml', 'backoffDelay', 'formatTSV'],
     ['dedupeOrders', 'fetchWithTimeout', 'fetchOrderDetails', 'extractAddressFromDoc'],
     ['parseOrdersV2JSON', 'formatAmount', 'getPath', 'createParseResult', 'buildDiagnosticsMarkdown'],
-    ['detectImageType', 'extractComposerAction', 'buildXlsxWorkbook', 'downloadXLSX']
+    ['detectImageType', 'extractComposerAction', 'buildXlsxWorkbook', 'downloadXLSX'],
+    ['extractOrderNumber', 'filterOrdersByMonth', 'describeOrderSchema', 'diagnoseReport']
 ];
 const EXPORTS = EXPORT_GROUPS.flat();
 
@@ -315,7 +319,7 @@ function checkMarkdownDeclarations(builtContent, label) {
 function verifyArtifacts(artifacts) {
     const { version, userscriptContent, extensionContent, manifestContent } = artifacts;
 
-    // Проверка 2: структурное сравнение с исходниками src/ (17 экспортов).
+    // Проверка 2: структурное сравнение с исходниками src/ (25 экспортов).
     const srcContent = buildSrcContent();
     const cmpUs = compareExports(userscriptContent, srcContent);
     const cmpExt = compareExports(extensionContent, srcContent);

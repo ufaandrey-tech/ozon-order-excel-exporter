@@ -16,8 +16,7 @@ const assert = require('node:assert');
 const userScript = require('../dist/ozon-orders-copier.user.js');
 const {
     ORDERLIST_JSON_OLD,
-    ORDERLIST_JSON_NEW,
-    ORDERLIST_JSON_ORDER_NUMBER
+    ORDERLIST_JSON_NEW
 } = require('./fixtures/orderlist-json.js');
 
 const implementations = [
@@ -53,16 +52,6 @@ for (const { name, m } of implementations) {
         const orders = m.parseOrdersV2JSON(ORDERLIST_JSON_OLD.ordersV2);
         const inTransit = orders.find(o => o.orderNumber === '00000000-0001');
         assert.strictEqual(inTransit.paymentStatus, '✅ Оплачен');
-    });
-}
-
-// Регрессия для актуальных ссылок Ozon: ?orderNumber=...
-for (const { name, m } of implementations) {
-    test(`${name}: актуальная схема ссылок ?orderNumber= — заказы распознаются`, () => {
-        const orders = m.parseOrdersV2JSON(ORDERLIST_JSON_ORDER_NUMBER.ordersV2);
-        assert.strictEqual(orders.length, 2);
-        assert.strictEqual(orders[0].orderNumber, '00000000-0003');
-        assert.strictEqual(orders[1].orderNumber, '00000000-0004');
     });
 }
 
@@ -258,3 +247,153 @@ for (const { name, m } of implementations) {
         assert.ok(!md.includes('🟡 N/A'), 'для потерянного адреса не должно быть «🟡 N/A»');
     });
 }
+
+// ============================================================
+// v9.43 (26–27.11.2026): поддержка новой схемы Ozon.
+//   - extractOrderNumber — новый формат ссылок ?orderNumber=… (и старый ?order=…)
+//   - filterOrdersByMonth — фильтр архива «Завершённые» за последний месяц
+//   - parseOrdersV2JSON новой схемы: адрес в subtitle, окно доставки в статусе
+// ============================================================
+for (const { name, m } of implementations) {
+    test(`${name}: v9.43 extractOrderNumber — новый формат ?orderNumber=…`, () => {
+        assert.strictEqual(
+            m.extractOrderNumber('/my/orderdetails/?orderNumber=58957649-0617&selectedTab=active'),
+            '58957649-0617');
+        assert.strictEqual(
+            m.extractOrderNumber('https://www.ozon.ru/my/orderdetails/?orderNumber=58957649-0615'),
+            '58957649-0615');
+    });
+
+    test(`${name}: v9.43 extractOrderNumber — старый формат ?order=…`, () => {
+        assert.strictEqual(m.extractOrderNumber('/my/orderdetails/?order=58957649-0583'), '58957649-0583');
+        assert.strictEqual(m.extractOrderNumber('https://ozon.ru/my/orderdetails/?order=0119516103-0118'), '0119516103-0118');
+    });
+
+    test(`${name}: v9.43 extractOrderNumber — мусор → '' (без исключений)`, () => {
+        assert.strictEqual(m.extractOrderNumber(''), '');
+        assert.strictEqual(m.extractOrderNumber(null), '');
+        assert.strictEqual(m.extractOrderNumber('/my/orderlist/'), '');
+        // «orderNumber=» НЕ должно матчиться как «order=»
+        assert.strictEqual(m.extractOrderNumber('orderNumber=abc'), '');
+    });
+
+    test(`${name}: v9.43 filterOrdersByMonth — оставляет только последние 30 дней`, () => {
+        const now = new Date(2026, 10, 27); // 27.11.2026
+        const orders = [
+            { orderNumber: 'A', cardDeliveryDate: '20.11.2026' }, // 7 дней назад — оставить
+            { orderNumber: 'B', cardDeliveryDate: '15.10.2026' }, // >30 дней — убрать
+            { orderNumber: 'C', cardDeliveryDate: '27.09.2026' }, // ровно 61 день — убрать
+            { orderNumber: 'D', cardDeliveryDate: '26.11.2026' }  // вчера — оставить
+        ];
+        const kept = m.filterOrdersByMonth(orders, 30, now).map(o => o.orderNumber);
+        assert.deepStrictEqual(kept, ['A', 'D']);
+    });
+
+    test(`${name}: v9.43 filterOrdersByMonth — без даты заказ сохраняется (lenient)`, () => {
+        const now = new Date(2026, 10, 27);
+        const orders = [{ orderNumber: 'X', cardDeliveryDate: '' }, { orderNumber: 'Y', date: '' }];
+        const kept = m.filterOrdersByMonth(orders, 30, now).map(o => o.orderNumber);
+        assert.deepStrictEqual(kept, ['X', 'Y']);
+    });
+}
+
+// Новая схема Ozon (диагностика 27.11.2026): адрес ПВЗ в leftBlock.subtitle.text,
+// окно доставки — в статусе («Доставим 14 – 25 декабря»), title отсутствует.
+const ORDERLIST_JSON_2026_11 = {
+    ordersV2: [
+        {
+            leftBlock: {
+                textIcon: {
+                    text: { text: 'Доставим 14 – 25 декабря' },
+                    common: { action: { behavior: 'BEHAVIOR_TYPE_REDIRECT', link: '/my/orderdetails/?orderNumber=58957649-0617' } }
+                },
+                subtitle: { text: 'Пункт Ozon: ул. Тёплый Стан, 9 к. 4 стр. 1' }
+            },
+            rightBlock: {
+                products: {
+                    products: [
+                        {
+                            image: { productMedia: { image: { url: 'https://ir.ozone.ru/s3/multimedia-1-3/7884756723.jpg' } }, badge: { text: '2 шт' } },
+                            badgeStatus: { text: 'Не оплачен' },
+                            price: { price: [{ text: '486 ₽' }] }
+                        }
+                    ]
+                }
+            }
+        }
+    ]
+};
+
+for (const { name, m } of implementations) {
+    test(`${name}: v9.43 новая схема — orderNumber из ?orderNumber=, адрес из subtitle, окно доставки из статуса`, () => {
+        const orders = m.parseOrdersV2JSON(ORDERLIST_JSON_2026_11.ordersV2);
+        assert.strictEqual(orders.length, 1, 'заказ должен распарситься (номер из orderNumber=)');
+        const o = orders[0];
+        assert.strictEqual(o.orderNumber, '58957649-0617');
+        assert.strictEqual(o.pickupPoint, 'ул. Тёплый Стан, 9 к. 4 стр. 1');
+        assert.ok(!(o._na || []).includes('pickupPoint'), 'адрес найден в subtitle — N/A быть не должно');
+        assert.ok(/^14[–-]25\.12\.\d{4}$/.test(o.cardDeliveryDate),
+            `окно доставки из статуса, получено: ${o.cardDeliveryDate}`);
+        assert.strictEqual(o.paymentStatus, '❌ Не оплачен', 'badgeStatus «Не оплачен» → статус оплаты');
+        // Количество из плашки «2 шт» (image.badge.text)
+        assert.strictEqual(o.items[0].qty, '2');
+        assert.strictEqual(o.fallbackAmount, '486');
+    });
+}
+
+// ============================================================
+// v9.43: относительные даты («сегодня»/«завтра») новой схемы статусов.
+// ============================================================
+for (const { name, m } of implementations) {
+    test(`${name}: v9.43 parseDeliveryDate — «Доставим завтра» → дата = завтра`, () => {
+        const out = m.parseDeliveryDate('Доставим завтра');
+        const t = new Date(); t.setDate(t.getDate() + 1);
+        const expected = String(t.getDate()).padStart(2, '0') + '.' +
+            String(t.getMonth() + 1).padStart(2, '0') + '.' + t.getFullYear();
+        assert.strictEqual(out, expected);
+    });
+
+    test(`${name}: v9.43 parseDeliveryDate — «Сегодня с 10:00 до 22:00» → дата = сегодня`, () => {
+        const out = m.parseDeliveryDate('Сегодня с 10:00 до 22:00');
+        const t = new Date();
+        const expected = String(t.getDate()).padStart(2, '0') + '.' +
+            String(t.getMonth() + 1).padStart(2, '0') + '.' + t.getFullYear();
+        assert.strictEqual(out, expected);
+    });
+}
+
+// ============================================================
+// v9.43: дистанционная диагностика — describeOrderSchema / diagnoseReport.
+// Отчёт должен позволить разобраться по ОДНОМУ файлу от другого пользователя.
+// ============================================================
+for (const { name, m } of implementations) {
+    test(`${name}: v9.43 describeOrderSchema — показывает реальные пути полей заказа`, () => {
+        const rows = m.describeOrderSchema(ORDERLIST_JSON_2026_11.ordersV2);
+        assert.ok(Array.isArray(rows) && rows.length > 0, 'должны быть строки схемы');
+        const text = rows.join('\n');
+        assert.ok(text.includes('orderNumber'), 'в схеме должен быть путь с номером заказа');
+        assert.ok(text.includes('leftBlock.subtitle.text'), 'в схеме должен быть subtitle (адрес новой схемы)');
+        assert.ok(text.includes('badgeStatus.text'), 'в схеме должен быть badgeStatus (оплата)');
+        assert.ok(text.includes('leftBlock keys'), 'в схеме должны быть ключи leftBlock');
+    });
+
+    test(`${name}: v9.43 describeOrderSchema — пустой вход → []`, () => {
+        assert.deepStrictEqual(m.describeOrderSchema(null), []);
+        assert.deepStrictEqual(m.describeOrderSchema([]), []);
+    });
+
+    test(`${name}: v9.43 diagnoseReport — проблемы распознаются`, () => {
+        const lines = m.diagnoseReport({ activeOrders: 0, orderNumberFail: 3, totalOrders: 0 });
+        const text = lines.join('\n');
+        assert.ok(text.includes('❌'), 'должен быть вердикт с проблемой');
+        assert.ok(text.includes('номер заказа'), 'должна быть упомянута проблема номера заказа');
+    });
+
+    test(`${name}: v9.43 diagnoseReport — всё хорошо → ✅ без проблем`, () => {
+        const lines = m.diagnoseReport({ activeOrders: 3, archiveOrders: 2, totalOrders: 5 });
+        assert.ok(lines.join('\n').includes('✅'), 'должен быть вердикт ✅');
+    });
+}
+
+
+

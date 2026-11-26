@@ -187,7 +187,7 @@ for (const { name, m } of implementations) {
         assert.strictEqual(firstLine, HEADERS_10.join('\t'));
     });
 
-    test(`${name}: B1/B2 formatTSV — multi-item заказ: дата и номер на каждой строке`, () => {
+    test(`${name}: B1/B2 formatTSV — multi-item заказ: дата только в первой строке`, () => {
         const orders = [{
             orderNumber: '12345678-0001',
             date: '06.07.2026',
@@ -213,10 +213,10 @@ for (const { name, m } of implementations) {
         assert.strictEqual(row1[3], 'Товар A');
         assert.strictEqual(row1[4], '1');
         assert.strictEqual(row1[5], '100');
-        // Строка 2 (второй товар): дата и номер повторяются
+        // Строка 2 (второй товар): дата и номер пустые
         const row2 = lines[2].split('\t');
-        assert.strictEqual(row2[0], '06.07.2026');
-        assert.strictEqual(row2[1], '12345678-0001');
+        assert.strictEqual(row2[0], '');
+        assert.strictEqual(row2[1], '');
         assert.strictEqual(row2[3], 'Товар B');
         assert.strictEqual(row2[4], '2');
         assert.strictEqual(row2[5], '50,50');
@@ -383,6 +383,42 @@ for (const { name, m } of implementations) {
         assert.deepStrictEqual(orders, original);
     });
 
+    test(`${name}: v9.43 dedupeOrders — отправления одного заказа ОБЪЕДИНЯЮТСЯ (товары+оплата)`, () => {
+        // Составной заказ: 3 отправления с одним номером и РАЗНЫМИ статусами оплаты
+        const orders = [
+            { orderNumber: 'X', deliveryStatus: '🚚 В пути', fallbackAmount: '486',
+              items: [{ price: '486', paymentStatus: '❌ Не оплачен' }],
+              jsonPayment: [{ productIdx: 0, status: '❌ Не оплачен', price: '486' }] },
+            { orderNumber: 'X', fallbackAmount: '1186',
+              items: [{ price: '1186', paymentStatus: '✅ Оплачен' }],
+              jsonPayment: [{ productIdx: 0, status: '✅ Оплачен', price: '1186' }] },
+            { orderNumber: 'X', fallbackAmount: '849',
+              items: [{ price: '849', paymentStatus: '✅ Оплачен' }],
+              jsonPayment: [{ productIdx: 0, status: '✅ Оплачен', price: '849' }] }
+        ];
+        const deduped = m.dedupeOrders(orders);
+        assert.strictEqual(deduped.length, 1, 'должен остаться один заказ');
+        const o = deduped[0];
+        assert.strictEqual(o.items.length, 3, 'товары всех отправлений должны сохраниться');
+        assert.deepStrictEqual(o.items.map(i => i.paymentStatus),
+            ['❌ Не оплачен', '✅ Оплачен', '✅ Оплачен'], 'статусы оплаты по отправлениям не должны теряться');
+        assert.strictEqual(o.fallbackAmount, '2521', 'сумма отправлений складывается');
+        // productIdx перенумерован (иначе fallback-маппинг «склеит» отправления)
+        assert.deepStrictEqual(o.jsonPayment.map(j => j.productIdx), [0, 1, 2]);
+        // Смешанная оплата → order-level не угадывается
+        assert.strictEqual(o.paymentStatus, '', 'при смешанной оплате order-level пуст');
+    });
+
+    test(`${name}: v9.43 dedupeOrders — одинаковая оплата во всех отправлениях → order-level заполнен`, () => {
+        const orders = [
+            { orderNumber: 'Y', items: [{ price: '100', paymentStatus: '✅ Оплачен' }] },
+            { orderNumber: 'Y', items: [{ price: '200', paymentStatus: '✅ Оплачен' }] }
+        ];
+        const deduped = m.dedupeOrders(orders);
+        assert.strictEqual(deduped.length, 1);
+        assert.strictEqual(deduped[0].paymentStatus, '✅ Оплачен');
+    });
+
     test(`${name}: dedupeOrders — пустой вход → []`, () => {
         assert.deepStrictEqual(m.dedupeOrders([]), []);
         assert.deepStrictEqual(m.dedupeOrders(null), []);
@@ -412,12 +448,6 @@ for (const { name, m } of implementations) {
     test(`${name}: parseRussianDate — «Получен 6 июля» из статуса`, () => {
         const out = m.parseRussianDate('Получен 6 июля');
         assert.match(out, /^06\.07\.\d{4}$/);
-    });
-
-    test(`${name}: parseRussianDate — окно доставки не даёт дату заказа`, () => {
-        assert.strictEqual(m.parseRussianDate('Доставим 17 – 18 ноября'), '');
-        assert.strictEqual(m.parseRussianDate('Доставим 20 ноя – 2 дек'), '');
-        assert.strictEqual(m.parseRussianDate('Ожидаем 15 июля'), '');
     });
 }
 

@@ -23,8 +23,8 @@
     // Таймаут попытки — 5 с (реальный, через fetchWithTimeout: и заголовки, и чтение тела).
     async function fetchOrderDetailsOnce(orderNumber, signal) {
         try {
-            // Ozon сейчас использует orderNumber; старый order больше не
-            // открывает детали для ссылок из актуального state-orderList.
+            // Новый формат Ozon (с 26.11.2026): /my/orderdetails/?orderNumber=…&selectedTab=active
+            // Старый формат (?order=…) сервер всё ещё понимает, но используем актуальный.
             const url = `/my/orderdetails/?orderNumber=${encodeURIComponent(orderNumber)}`;
             const resp = await fetchWithTimeout(url, { ms: 5000, signal, credentials: 'include' });
             if (!resp.ok) {
@@ -342,44 +342,9 @@
                     if (/^Пункт\s+(Ozon|выдачи)\s*,?\s*.+/i.test(t)) { addrEl = el; break; }
                 }
             }
-            // 2b) Партнёрские ПВЗ: «Ростовская область, Пункт Партнера 1296255».
-            //    Адрес не начинается с «Пункт Ozon», поэтому шаг 2 его не ловит.
-            //    Приоритет — элемент без лейбла «Доставка в пункт выдачи».
-            if (!addrEl) {
-                const _partner = doc.querySelectorAll('[class*="b35"] .tsBody400Small, [class*="b35"] span, [class*="b35"] div');
-                const _matches = [];
-                for (const el of _partner) {
-                    const t = (el.textContent || '').trim();
-                    if (!t || t.length > 400) continue;
-                    if (/Пункт\s+Партн[её]ра/i.test(t)) _matches.push({ el, t });
-                }
-                const _clean = _matches.find(c => !/^Доставка\s+в\s+пункт\s+выдачи/i.test(c.t));
-                if (_clean) addrEl = _clean.el;
-                else if (_matches.length > 0) addrEl = _matches[0].el;
-            }
-            // 2c) Лейбл «Доставка в пункт выдачи» + адрес в соседнем элементе.
-            if (!addrEl) {
-                const _labels = doc.querySelectorAll('[class*="b35"] span, [class*="b35"] div');
-                for (const el of _labels) {
-                    const t = (el.textContent || '').trim();
-                    if (!/^Доставка\s+в\s+пункт\s+выдачи$/i.test(t)) continue;
-                    const next = el.nextElementSibling;
-                    if (next) {
-                        const nt = (next.textContent || '').trim();
-                        if (nt && nt.length <= 400) { addrEl = next; break; }
-                    }
-                    const parent = el.parentElement;
-                    if (parent) {
-                        const pt = (parent.textContent || '').trim();
-                        if (pt.length > t.length && pt.length <= 500) { addrEl = parent; break; }
-                    }
-                }
-            }
             // Более полный адрес: "Пункт Ozon, Россия, Ростовская, ..., 30"
             if (addrEl) {
-                let fullText = (addrEl.textContent || '').trim();
-                // Убираем лейбл, если адрес склеен с ним («Доставка в пункт выдачиРостовская…»)
-                fullText = fullText.replace(/^Доставка\s+в\s+пункт\s+выдачи\s*/i, '').trim();
+                const fullText = (addrEl.textContent || '').trim();
                 // Извлекаем после "Пункт Ozon, " — полный адрес
                 const m = fullText.match(/Пункт\s+Ozon[,\s]+(.+)/i);
                 detailsAddress = m ? m[1].trim() : fullText.replace(/^(Пункт\s+Ozon[,\s]*)/i, '');
@@ -393,7 +358,7 @@
             }
             // Диагностика: логируем результат извлечения адреса
             Diagnostics.logParseResult(orderNumber, 'detailsAddress',
-                'каскад: .b35_5_3-b4 → .b35_5_2-b4 → .b35_5_1-b4 → [class*=b35] span{^Пункт (Ozon|выдачи)} → Пункт Партнера → лейбл «Доставка в пункт выдачи» → .tsCompactControl500Medium',
+                'каскад: .b35_5_3-b4 → .b35_5_2-b4 → .b35_5_1-b4 → [class*=b35] span{^Пункт (Ozon|выдачи)} → .tsCompactControl500Medium',
                 detailsAddress);
 
             // Диагностика: пробы DOM-селекторов для detailsAddress на orderdetails.
@@ -506,31 +471,17 @@
         return { items: [], address: '', error: 'таймаут загрузки деталей заказа' };
     }
 
-    // ============================================================
-    // 7c. ОБОГАЩЕНИЕ ЗАКАЗОВ ДАННЫМИ ИЗ orderdetails
-    // ============================================================
-
     async function enrichOrdersWithProducts(orders, onProgress) {
         const controller = new AbortController();
         const CONCURRENCY = 2; // 2 одновременных запроса
 
-        // Плитки без номера заказа остаются частичными (дата, статус, цены, фото).
-        // Номер у них не извлекается детерминированно: в HTML/JSON его нет.
         for (let i = 0; i < orders.length; i += CONCURRENCY) {
             const batch = orders.slice(i, i + CONCURRENCY);
             const results = await Promise.all(
-                batch.map(order => {
-                    // Плитки без номера заказа (завершённые в «Актуальных»)
-                    // нельзя обогатить: у них нет ссылки на orderdetails.
-                    // Их частичные items (фото/цены с карточки) сохраняем как есть.
-                    if (!order.orderNumber) return Promise.resolve(null);
-                    return fetchOrderDetails(order.orderNumber, controller.signal);
-                })
+                batch.map(order => fetchOrderDetails(order.orderNumber, controller.signal))
             );
             results.forEach((result, idx) => {
                 const order = orders[i + idx];
-                // null — заказ без номера, данные с карточки уже заполнены.
-                if (result === null) return;
                 const data = result || { items: [], address: '' };
                 const list = data.items || [];
                 // Ошибка загрузки деталей (таймаут/HTTP после retry) — пробрасываем заказу,

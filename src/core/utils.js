@@ -6,7 +6,7 @@
 //   safeCell (717–722).
 // Зависимости: нет (чистые функции, DOM/GM не читают).
 // Объявляет: escapeHtml, backoffDelay, extractComposerAction,
-//   dedupeOrders, safeCell, getPath, formatAmount.
+//   extractOrderNumber, dedupeOrders, safeCell, getPath, formatAmount.
 // ============================================================
 
     // ============================================================
@@ -59,18 +59,106 @@
         return null;
     }
 
-    // Дедупликация заказов по orderNumber: первый заказ сохраняется, дубли удаляются.
-    // Для карточек без номера (плитки завершённых заказов) ключом служит _domKey.
-    // НЕ мутирует исходный массив — возвращает новый массив уникальных заказов.
+    // Чистое извлечение номера заказа из ссылки/строки.
+    // Поддерживает ОБА формата Ozon:
+    //   - новый (с 26.11.2026):  …/my/orderdetails/?orderNumber=58957649-0617&selectedTab=active
+    //   - старый:                …/my/orderdetails/?order=58957649-0583
+    // Возвращает «XXXXXXXX-XXXX» (или полный номер отправления «XXXXXXXX-XXXX-N»
+    // при composition), либо '' если номер не найден. Никогда не бросает исключение.
+    // ВАЖНО: проверяем orderNumber ПЕРЕД order=, иначе «orderNumber=…» даст ложное
+    // совпадение по подстроке «order=» (regex order= не матчит «orderNumber=»
+    // из-за 'N', поэтому порядок не критичен, но так безопаснее и читаемее).
+    function extractOrderNumber(input) {
+        if (!input) return '';
+        const s = String(input);
+        // Новый формат: orderNumber=XXXXXXXX-XXXX (возможно & selectedTab=…)
+        let m = s.match(/[?&]orderNumber=(\d{5,}(?:-\d+)*)/);
+        if (m) return m[1];
+        // Старый формат: ?order=XXXXXXXX-XXXX
+        m = s.match(/[?&]order=(\d{5,}(?:-\d+)*)/);
+        if (m) return m[1];
+        return '';
+    }
+
+    // Объединение отправлений одного заказа по orderNumber.
+    // Ozon показывает составной заказ НЕСКОЛЬКИМИ карточками (по одной на
+    // отправление): у них одинаковый orderNumber, но разные товары, суммы,
+    // окна доставки и СТАТУСЫ ОПЛАТЫ (например 486 ₽ — «Не оплачен», а
+    // 1186 ₽ и 849 ₽ — «Оплачен» в одном заказе).
+    // Раньше дубли просто отбрасывались (оставляли первое отправление), из-за
+    // чего терялись товары и статусы оплаты остальных отправлений.
+    // Теперь склеиваем: items и jsonPayment объединяются, суммы суммируются,
+    // первые непустые order-level поля (адрес/дата) сохраняются.
+    // НЕ мутирует исходный массив — возвращает новый.
     function dedupeOrders(orders) {
-        const seen = new Set();
+        const byNumber = new Map();
         const result = [];
         for (const o of orders || []) {
-            const key = o.orderNumber || o._domKey || '';
-            if (!seen.has(key)) {
-                seen.add(key);
+            if (!o) continue;
+            if (!o.orderNumber) {
+                // Заказ без номера (аномалия) — не с чем объединять, оставляем как есть
                 result.push(o);
+                continue;
             }
+            const key = o.orderNumber;
+            if (!byNumber.has(key)) {
+                // Первое отправление: делаем копию (не мутируем вход)
+                const copy = { ...o };
+                copy.items = Array.isArray(o.items) ? o.items.slice() : [];
+                if (Array.isArray(o.jsonPayment)) copy.jsonPayment = o.jsonPayment.slice();
+                byNumber.set(key, copy);
+                result.push(copy);
+                continue;
+            }
+            // Последующие отправления того же заказа — ВЛИВАЕМ в аккумулятор
+            const acc = byNumber.get(key);
+            if (Array.isArray(o.items) && o.items.length > 0) {
+                acc.items = (acc.items || []).concat(o.items);
+            }
+            if (Array.isArray(o.jsonPayment) && o.jsonPayment.length > 0) {
+                acc.jsonPayment = (acc.jsonPayment || []).concat(o.jsonPayment);
+            }
+            // Сумма отправлений — складываем (используется как fallback при сбое fetch)
+            const sum = (a, b) => {
+                const x = parseFloat(String(a == null ? '' : a).replace(',', '.'));
+                const y = parseFloat(String(b == null ? '' : b).replace(',', '.'));
+                if (isNaN(y)) return a || '';
+                if (isNaN(x)) return b || '';
+                return formatAmount(x + y);
+            };
+            if (o.fallbackAmount) {
+                acc.fallbackAmount = sum(acc.fallbackAmount, o.fallbackAmount);
+            }
+            // Первые непустые order-level поля (адрес ПВЗ, дата заказа) сохраняем
+            if (!acc.pickupPoint && o.pickupPoint) acc.pickupPoint = o.pickupPoint;
+            if (!acc.date && o.date) acc.date = o.date;
+            if (!acc.cardDeliveryDate && o.cardDeliveryDate) acc.cardDeliveryDate = o.cardDeliveryDate;
+            // deliveryStatus: оставляем статус первого отправления, но если оно
+            // отменено, а есть живое — берём живое (чтобы заказ не «покраснел»).
+            if (acc.deliveryStatus === '❌ Отменён' && o.deliveryStatus && o.deliveryStatus !== '❌ Отменён') {
+                acc.deliveryStatus = o.deliveryStatus;
+            }
+            // _na (диагностика): объединяем как множество
+            if (Array.isArray(o._na)) {
+                const set = new Set((acc._na || []).concat(o._na));
+                acc._na = [...set];
+            }
+        }
+        // Перенумеровать productIdx в jsonPayment по фактическому порядку товаров,
+        // чтобы fallback-маппинг по индексу не «склеивал» разные отправления
+        // (после объединения у всех записей был productIdx = 0).
+        for (const o of result) {
+            if (Array.isArray(o.jsonPayment) && o.items && o.items.length) {
+                o.jsonPayment.forEach((jp, i) => {
+                    if (i < o.items.length) jp.productIdx = i;
+                });
+            }
+            // Пересчитать order-level статус оплаты по объединённым товарам.
+            // Если статусы разные (смешанная оплата) — не угадываем, оставляем пусто
+            // (как в parseOrdersV2JSON); конкретика остаётся в item.paymentStatus.
+            const pays = new Set((o.items || []).map(it => it.paymentStatus).filter(Boolean));
+            if (pays.size === 1) o.paymentStatus = [...pays][0];
+            else if (pays.size > 1) o.paymentStatus = '';
         }
         return result;
     }

@@ -59,16 +59,8 @@
         return `${d}.${month}.${year}`;
     }
 
-    // Статусы «Доставим 17 – 18 ноября» / «Ожидаем 15 июля» содержат дату
-    // БУДУЩЕГО события доставки, а не дату заказа/получения. Иначе окно
-    // доставки попадает в «Дата заказа» (см. баг v9.27: заказ 0146 → 18.11).
-    function isUpcomingDeliveryText(text) {
-        return /доставим|ожидаем|ожидаемая|ожидается|прибудет|курьер/i.test(String(text || ''));
-    }
-
     function parseRussianDate(text) {
         if (!text) return '';
-        if (isUpcomingDeliveryText(text)) return '';
         // Только явная дата в статусе вида "Получен 6 июля" / "6 июля" —
         // НЕ использовать для всего текста карточки (там «хранится до…»).
         const m = text.match(new RegExp(
@@ -108,6 +100,21 @@
             const year = yearForDeliveryMonth(month, text);
             return `${d}.${month}.${year}`;
         };
+        const fmtDate = (dt) => {
+            const d = String(dt.getDate()).padStart(2, '0');
+            const mo = String(dt.getMonth() + 1).padStart(2, '0');
+            return `${d}.${mo}.${dt.getFullYear()}`;
+        };
+
+        // Относительные дни (схема orderlist 27.11.2026):
+        //   «Доставим завтра»  → завтрашняя дата;
+        //   «Сегодня с 10:00 до 22:00» (готов к выдаче) → сегодняшняя дата.
+        if (/(^|[^а-яё])сегодня/i.test(src)) return fmtDate(new Date());
+        if (/(^|[^а-яё])завтра/i.test(src)) {
+            const t = new Date();
+            t.setDate(t.getDate() + 1);
+            return fmtDate(t);
+        }
 
         // Диапазон: "с 17 до 18 июля" / "17 - 18 июля" / "17–18 июля"
         let m = src.match(new RegExp(
