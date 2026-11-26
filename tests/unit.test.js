@@ -213,10 +213,10 @@ for (const { name, m } of implementations) {
         assert.strictEqual(row1[3], 'Товар A');
         assert.strictEqual(row1[4], '1');
         assert.strictEqual(row1[5], '100');
-        // Строка 2 (второй товар): дата и номер пустые
+        // Строка 2 (второй товар): дата и номер ПОВТОРЯЮТСЯ (v9.43, как в XLSX)
         const row2 = lines[2].split('\t');
-        assert.strictEqual(row2[0], '');
-        assert.strictEqual(row2[1], '');
+        assert.strictEqual(row2[0], '06.07.2026');
+        assert.strictEqual(row2[1], '12345678-0001');
         assert.strictEqual(row2[3], 'Товар B');
         assert.strictEqual(row2[4], '2');
         assert.strictEqual(row2[5], '50,50');

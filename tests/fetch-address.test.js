@@ -97,4 +97,46 @@ for (const { name, m } of implementations) {
         const { address } = m.extractAddressFromDoc(doc, '00000000-0005');
         assert.strictEqual(address, '');
     });
+
+    test(`${name}: v9.43 detailsAddress — партнёрский ПВЗ «Пункт Партнера» → адрес извлечён`, () => {
+        // Партнёрский пункт: адрес НЕ начинается с «Пункт Ozon», поэтому шаг 2 его
+        // не ловит. Ловит шаг 2b (/Пункт\s+Партн[её]ра/). Формат: «Пункт Партнера 1296255».
+        const doc = {
+            querySelector() { return null; },
+            querySelectorAll(sel) {
+                if (sel === '[class*="b35"] span') {
+                    // Шаг 2 (^Пункт (Ozon|выдачи)) не должен схватить партнёрский адрес
+                    return [fakeEl('Пункт Партнера 1296255', 'b35_5_3-b4 tsBody400Small')];
+                }
+                if (sel === '[class*="b35"] .tsBody400Small, [class*="b35"] span, [class*="b35"] div') {
+                    return [fakeEl('Ростовская область, Пункт Партнера 1296255', 'b35_5_3-b4 tsBody400Small')];
+                }
+                return [];
+            }
+        };
+        const { address } = m.extractAddressFromDoc(doc, '00000000-0006');
+        assert.ok(/Пункт\s+Партн[её]ра/.test(address), `ожидался партнёрский адрес, получено: ${address}`);
+        assert.ok(address.includes('1296255'), `в адресе должен быть номер партнёрского ПВЗ`);
+    });
+
+    test(`${name}: v9.43 detailsAddress — адрес, склеенный с лейблом «Доставка в пункт выдачи»`, () => {
+        // Склейка: «Доставка в пункт выдачиРостовская область, …» — шаг 2 не ловит
+        // (начинается с «Доставка»), шаг 2b ловит «Пункт Партнера», затем pre-clean
+        // срезает лейбл. Проверяем, что лейбл не остаётся в адресе.
+        const doc = {
+            querySelector() { return null; },
+            querySelectorAll(sel) {
+                if (sel === '[class*="b35"] span') {
+                    return [fakeEl('Доставка в пункт выдачиРостовская область, Пункт Партнера 1296255', 'b35_5_3-b4 tsBody400Small')];
+                }
+                if (sel === '[class*="b35"] .tsBody400Small, [class*="b35"] span, [class*="b35"] div') {
+                    return [fakeEl('Доставка в пункт выдачиРостовская область, Пункт Партнера 1296255', 'b35_5_3-b4 tsBody400Small')];
+                }
+                return [];
+            }
+        };
+        const { address } = m.extractAddressFromDoc(doc, '00000000-0007');
+        assert.ok(!/^Доставка\s+в\s+пункт\s+выдачи/i.test(address), `лейбл не должен остаться в адресе: ${address}`);
+        assert.ok(address.includes('Ростовская'), `адрес должен быть извлечён: ${address}`);
+    });
 }

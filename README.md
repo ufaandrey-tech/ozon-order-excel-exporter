@@ -230,7 +230,7 @@ npm test        # pretest автоматически собирает dist/, з�
 
 ## 🧪 Тесты
 
-- Автотесты **собранного кода** из `dist/`: `npm test` (Node ≥ 18, без внешних зависимостей) — **114/114 зелёных**
+- Автотесты **собранного кода** из `dist/`: `npm test` (Node ≥ 18, без внешних зависимостей) — **117/117 зелёных**
 - `pretest` автоматически собирает `dist/` перед прогоном — тесты всегда проверяют актуальный артефакт
 - Парсинг JSON orderlist вынесен в **чистую функцию** [`parseOrdersV2JSON`](src/core/parse.js) (без DOM) — она тестируется на реальных схемах Ozon (старая + новая) в [`tests/parse-json.test.js`](tests/parse-json.test.js)
 - Диагностический отчёт **параметризован** — [`buildDiagnosticsMarkdown(env, deduped, state)`](src/core/diagnostics.js) получает состояние (errors/parseResults/…) параметром, что позволяет тестировать OK/FAIL/N/A и Markdown-рендер без браузера

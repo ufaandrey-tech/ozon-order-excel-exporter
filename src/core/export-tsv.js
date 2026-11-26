@@ -100,9 +100,12 @@
                         safeCell(picture) // J: Фото
                     ].join(sep) + '\n';
                 } else {
+                    // Дата и номер заказа — на КАЖДОЙ строке товара (как в XLSX):
+                    // иначе строки 2+ выглядят пустыми, и автофильтр/сортировка
+                    // в Excel «теряют» позиции многотоварного заказа.
                     tsv += [
-                        '',
-                        '',
+                        safeCell(o.date), // A: Дата заказа
+                        safeCell(o.orderNumber), // B: № Заказа
                         safeCell(displayStatus),
                         safeCell(name),
                         qty,

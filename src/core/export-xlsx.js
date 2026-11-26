@@ -111,10 +111,10 @@
 
                 // safeCell защищает строковые ячейки от формульной инъекции
                 // (= + - @ в начале). Числовые qtyNum/price остаются числами.
-                if (idx === 0) {
-                    ws.getCell(row, 1).value = safeCell(o.date); // A: Дата заказа
-                    ws.getCell(row, 2).value = safeCell(o.orderNumber); // B: № Заказа
-                }
+                // Дата и номер заказа — на КАЖДОЙ строке товара: иначе строки 2+
+                // выглядят пустыми, и автофильтр/сортировка «теряют» позиции.
+                ws.getCell(row, 1).value = safeCell(o.date); // A: Дата заказа
+                ws.getCell(row, 2).value = safeCell(o.orderNumber); // B: № Заказа
 
                 ws.getCell(row, 3).value = safeCell(displayStatus); // C: Статус доставки
                 ws.getCell(row, 4).value = safeCell(name); // D: Товары

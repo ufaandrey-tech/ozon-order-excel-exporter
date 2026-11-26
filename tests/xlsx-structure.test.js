@@ -209,4 +209,35 @@ for (const { name, m } of implementations) {
         assert.strictEqual(trace.columns.length, 10);
         assert.strictEqual(trace.columns[0].width, 14);
     });
+
+    test(`${name}: v9.43 buildXlsxWorkbook — № заказа и дата на КАЖДОЙ строке товара`, () => {
+        const { ExcelJS, trace } = createExcelJsStub();
+        const prev = global.ExcelJS;
+        global.ExcelJS = ExcelJS;
+        const orders = [{
+            orderNumber: '12345678-0009',
+            date: '05.05.2026',
+            deliveryStatus: '✅ Доставлен',
+            pickupPoint: 'ПВЗ',
+            cardDeliveryDate: '',
+            paymentStatus: '',
+            fallbackAmount: '',
+            error: '',
+            items: [
+                { name: 'Товар 1', price: '100', qty: '1', shipmentStatus: '✅ Доставлен', deliveryDate: '', paymentStatus: '', picture: '' },
+                { name: 'Товар 2', price: '200', qty: '1', shipmentStatus: '✅ Доставлен', deliveryDate: '', paymentStatus: '', picture: '' }
+            ]
+        }];
+        try {
+            m.buildXlsxWorkbook(orders, new Map(), ExcelJS);
+        } finally {
+            global.ExcelJS = prev;
+        }
+        // Данные начинаются со строки 2; товары — строки 2 и 3.
+        assert.strictEqual(trace.cells['2,1'].value, '05.05.2026', 'строка 1: дата заказа');
+        assert.strictEqual(trace.cells['2,2'].value, '12345678-0009', 'строка 1: № заказа');
+        assert.strictEqual(trace.cells['3,1'].value, '05.05.2026', 'строка 2: дата ПОВТОРЯЕТСЯ');
+        assert.strictEqual(trace.cells['3,2'].value, '12345678-0009', 'строка 2: № заказа ПОВТОРЯЕТСЯ');
+        assert.strictEqual(trace.cells['3,4'].value, 'Товар 2', 'строка 2: название товара');
+    });
 }
