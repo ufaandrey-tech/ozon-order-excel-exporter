@@ -281,9 +281,9 @@
                 ta.style.left = '-9999px';
                 document.body.appendChild(ta);
                 ta.select();
-                document.execCommand('copy');
+                const copied = document.execCommand('copy');
                 document.body.removeChild(ta);
-                return true;
+                return copied;
             } catch(e2) {
                 return false;
             }

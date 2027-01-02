@@ -246,7 +246,7 @@
         if (s.fetchErrors) problems.push(`ошибки загрузки деталей заказов: ${s.fetchErrors}`);
         if (problems.length === 0) {
             return ['✅ Критичных проблем не обнаружено.',
-                `Активных заказов: ${s.activeOrders || 0}, из архива (месяц): ${s.archiveOrders || 0}, всего в отчёте: ${s.totalOrders || 0}.`];
+                `Активных заказов: ${s.activeOrders || 0}, из архива: ${s.archiveOrders || 0}, всего в отчёте: ${s.totalOrders || 0}.`];
         }
         return ['❌ Обнаружены проблемы:'].concat(problems.map(p => '- ' + p));
     }
@@ -322,7 +322,7 @@
         L(`| Найдено заказов (после дедупликации) | ${deduped.length} |`);
         if (state.reportSummary) {
             L(`| — из них с активной вкладки | ${state.reportSummary.activeOrders || 0} |`);
-            L(`| — из архива «Завершённые» (месяц) | ${state.reportSummary.archiveOrders || 0} |`);
+            L(`| — из архива «Завершённые» | ${state.reportSummary.archiveOrders || 0} |`);
         }
         L(`| Всего ошибок | ${state.errors.length} |`);
         L(`| parse-результатов (diff) | ${state.parseResults.length} |`);

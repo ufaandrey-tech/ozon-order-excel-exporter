@@ -73,6 +73,7 @@
             // в return функции (см. { items, address, orderDate, deliveryDate });
             // внутри shipmentWidgets.forEach она только присваивается)
             let deliveryDate = '';
+            let deliveryYearExplicit = false;
 
             shipmentWidgets.forEach(el => {
                 const raw = el.getAttribute('data-state') || '';
@@ -133,6 +134,7 @@
                                 deliveryDate = parseRussianDate(statusText);
                             } catch(e) {}
                         }
+                        deliveryYearExplicit = !!deliveryDate && headerTexts.some(hasExplicitYear);
                     } catch(e) {}
 
                     // Товары в этой отправке
@@ -213,6 +215,7 @@
                                     qty: qty,
                                     shipmentStatus: normalizeStatus(shipmentStatus),
                                     deliveryDate: deliveryDate,
+                                    _yearExplicit: deliveryYearExplicit,
                                     paymentStatus: itemPayment,
                                     picture: picture
                                 });
@@ -270,6 +273,7 @@
             // Реальный селектор — диагностический: snapshot HTML + logParseResult.
             // Финальный селектор может уточняться после реального прогона (F8).
             let orderDate = '';
+            let orderYearExplicit = false;
             try {
                 const dateCandidates = [];
                 doc.querySelectorAll('.tsBody400Small, .tsBody500Medium, .tsCompactControl400Small, [class*="tsBody"], [class*="tsHeadline"]').forEach(el => {
@@ -285,8 +289,8 @@
                 }
                 for (const cand of dateCandidates) {
                     // Точный паттерн «от ДД месяца» (дата заказа, не доставки)
-                    const m = cand.match(new RegExp(`от\\s+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`, 'i'));
-                    if (m) { orderDate = formatDateParts(m[1], m[2]); break; }
+                    const m = cand.match(new RegExp(`от\\s+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`, 'i'));
+                    if (m) { orderDate = formatDateParts(m[1], m[2], m[3]); orderYearExplicit = !!m[3]; break; }
                     orderDate = parseRussianDate(cand);
                     if (orderDate) break;
                 }
@@ -301,7 +305,7 @@
                 Diagnostics.logError(orderNumber, 'fetchOrderDetails.orderDate', '', e);
             }
 
-            return { items: allItems, address: detailsAddress, orderDate, deliveryDate };
+            return { items: allItems, address: detailsAddress, orderDate, deliveryDate, orderYearExplicit, deliveryYearExplicit };
         } catch(e) {
             // AbortError не повторяем — отмена по сигналу вышестоящего кода
             if (e.name === 'AbortError') return { items: [], address: '' };
@@ -508,17 +512,33 @@
         return { items: [], address: '', error: 'таймаут загрузки деталей заказа' };
     }
 
-    async function enrichOrdersWithProducts(orders, onProgress) {
-        const controller = new AbortController();
+    // options.signal — остановка пользователем: оставшиеся заказы сохраняют данные
+    // из списка. options.state.blocked — Ozon начал отклонять запросы (403/429).
+    async function enrichOrdersWithProducts(orders, onProgress, options) {
+        const { signal = new AbortController().signal, state = {} } = options || {};
         // 4 одновременных запроса (было 2): вдвое быстрее на большом списке.
         // Умеренный параллелизм — не провоцирует rate-limit Ozon; при ошибке
         // срабатывает retry с backoff в fetchOrderDetails.
-        const CONCURRENCY = 4;
+        // Длинная история: медленнее и с паузами, чтобы не вызвать капчу.
+        const isLong = orders.length > 60;
+        const CONCURRENCY = isLong ? 2 : 4;
+        let rejectedInRow = 0;
 
         for (let i = 0; i < orders.length; i += CONCURRENCY) {
+            if (signal.aborted || state.blocked) {
+                const why = state.blocked
+                    ? 'детали не загружены: Ozon ограничил запросы'
+                    : 'детали не загружены: остановлено';
+                orders.slice(i).forEach(o => {
+                    o.error = why;
+                    o.items = (o.items || []).map(it => ({ ...it, name: it.name || `(${why})` }));
+                });
+                break;
+            }
+            if (isLong && i > 0) await sleepWithSignal(400 + Math.random() * 500, signal);
             const batch = orders.slice(i, i + CONCURRENCY);
             const results = await Promise.all(
-                batch.map(order => fetchOrderDetails(order.orderNumber, controller.signal))
+                batch.map(order => fetchOrderDetails(order.orderNumber, signal))
             );
             results.forEach((result, idx) => {
                 const order = orders[i + idx];
@@ -527,6 +547,11 @@
                 // Ошибка загрузки деталей (таймаут/HTTP после retry) — пробрасываем заказу,
                 // чтобы copyOrders/showPreview/downloadXLSX показали причину вместо статичного текста.
                 if (data.error) order.error = data.error;
+                else if (signal.aborted && list.length === 0) order.error = 'детали не загружены: остановлено';
+                rejectedInRow = /\b(403|429)\b/.test(data.error || '') ? rejectedInRow + 1 : 0;
+                if (rejectedInRow >= 6) state.blocked = true;
+                // Старые заказы: год в деталях сверяем с годом из списка
+                if (order._fromArchive) alignDetailsYears(order, data);
                 // Запасной адрес пункта выдачи со страницы orderdetails
                 if (!order.pickupPoint && data.address) {
                     order.pickupPoint = data.address;
@@ -563,6 +588,11 @@
                 // Fallback: дата доставки с orderlist-карточки (особенно «В пути»).
                 // Оплата: item-level из JSON orderlist → item из orderdetails → order-level fallback.
                 // При этом mergePaymentStatus не превращает unpaid→paid.
+                // Детали не загрузились — не теряем товары и цены, полученные из списка.
+                if (list.length === 0 && order.error && order.items && order.items.length > 0) {
+                    order.items = order.items.map(it => ({ ...it, name: it.name || `(${order.error})` }));
+                    return;
+                }
                 order.items = list.map((it, pi) => {
                     // Статус из JSON orderlist per‑product (точный)
                     // Маппинг: сначала по цене, затем по productIdx, затем для одного товара — любой статус

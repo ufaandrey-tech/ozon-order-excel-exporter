@@ -211,7 +211,7 @@
             .ozon-copy-progress {
                 left: 24px !important;
                 right: 24px !important;
-                bottom: 200px !important;
+                bottom: 350px !important;
                 min-width: auto !important;
                 max-width: none !important;
             }
@@ -281,9 +281,9 @@
                 ta.style.left = '-9999px';
                 document.body.appendChild(ta);
                 ta.select();
-                document.execCommand('copy');
+                const copied = document.execCommand('copy');
                 document.body.removeChild(ta);
-                return true;
+                return copied;
             } catch(e2) {
                 return false;
             }
@@ -304,7 +304,7 @@
 // карты встроены прямо в функции (normalizeStatus, pickBestPaymentStatus и др.)
 // и переносятся вместе с ними без изменений.
 
-    const SCRIPT_VERSION = '9.43';
+    const SCRIPT_VERSION = '9.44';
 // ============================================================
 // СЕКЦИЯ: src/core/utils.js
 // Источник: ozon-orders-copier.user.js — блок «1c. УТИЛИТЫ»,
@@ -336,6 +336,20 @@
     function backoffDelay(attempt) {
         const base = Math.min(500 * Math.pow(2, attempt), 5000);
         return base + Math.random() * 200;
+    }
+
+    // Пауза, которую прерывает signal. Не бросает исключение.
+    function sleepWithSignal(ms, signal) {
+        return new Promise(resolve => {
+            if (signal && signal.aborted) return resolve();
+            const done = () => {
+                clearTimeout(timer);
+                if (signal) signal.removeEventListener('abort', done);
+                resolve();
+            };
+            const timer = setTimeout(done, ms);
+            if (signal) signal.addEventListener('abort', done, { once: true });
+        });
     }
 
     // Чистое извлечение номера заказа из COMPOSER_ACTION-ссылки (base64 data-параметр).
@@ -628,6 +642,16 @@
     };
     const MONTHS_RU_NAMES = Object.keys(MONTHS_RU).join('|');
 
+    // Необязательный год после месяца: «6 июля 2019», «6 июля 2019 г.».
+    // Не принимаем за год сумму или количество: «6 июля 2050 ₽».
+    const YEAR_RU_OPT = '(?:\\s+(20\\d{2})(?!\\d|\\s*₽|\\s*шт))?';
+
+    // Есть ли в тексте дата, год которой не нужно угадывать.
+    function hasExplicitYear(text) {
+        return new RegExp(`\\d{1,2}\\s+(?:${MONTHS_RU_NAMES})\\s+20\\d{2}(?!\\d|\\s*₽|\\s*шт)`, 'i')
+            .test(String(text || '').replace(/\u00a0/g, ' '));
+    }
+
     // Год ДАТЫ ЗАКАЗА: «Получен 6 декабря» в январе → прошлый год.
     // Заказ не может быть из будущего: месяц > текущего → год − 1.
     function yearForOrderMonth(monthNum) {
@@ -657,11 +681,11 @@
         return year;
     }
 
-    function formatDateParts(day, monthName) {
+    function formatDateParts(day, monthName, explicitYear) {
         const month = MONTHS_RU[String(monthName).toLowerCase()] || '';
         if (!month) return '';
         const d = String(day).padStart(2, '0');
-        const year = yearForOrderMonth(month);
+        const year = explicitYear || yearForOrderMonth(month);
         return `${d}.${month}.${year}`;
     }
 
@@ -670,10 +694,10 @@
         // Только явная дата в статусе вида "Получен 6 июля" / "6 июля" —
         // НЕ использовать для всего текста карточки (там «хранится до…»).
         const m = text.match(new RegExp(
-            `(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`,
+            `(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`,
             'i'
         ));
-        if (m) return formatDateParts(m[1], m[2]);
+        if (m) return formatDateParts(m[1], m[2], m[3]);
         return '';
     }
 
@@ -699,11 +723,11 @@
 
         // Год доставки — контекстный (Вариант C): маркеры прошлого/будущего в statusText.
         // statusText = ИСХОДНЫЙ текст (text), а не нормализованный src.
-        const fmt = (day, monthName) => {
+        const fmt = (day, monthName, explicitYear) => {
             const month = MONTHS_RU[String(monthName).toLowerCase()] || '';
             if (!month) return '';
             const d = String(day).padStart(2, '0');
-            const year = yearForDeliveryMonth(month, text);
+            const year = explicitYear || yearForDeliveryMonth(month, text);
             return `${d}.${month}.${year}`;
         };
         const fmtDate = (dt) => {
@@ -724,12 +748,12 @@
 
         // Диапазон: "с 17 до 18 июля" / "17 - 18 июля" / "17–18 июля"
         let m = src.match(new RegExp(
-            `(?:с\\s+)?(\\d{1,2})\\s*(?:[-–—]|до)\\s*(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`,
+            `(?:с\\s+)?(\\d{1,2})\\s*(?:[-–—]|до)\\s*(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`,
             'i'
         ));
         if (m) {
             const month = MONTHS_RU[m[3].toLowerCase()] || '01';
-            const year = yearForDeliveryMonth(month, text);
+            const year = m[4] || yearForDeliveryMonth(month, text);
             const d1 = String(m[1]).padStart(2, '0');
             const d2 = String(m[2]).padStart(2, '0');
             if (d1 === d2) return `${d1}.${month}.${year}`;
@@ -738,32 +762,32 @@
 
         // "Ожидаем 15 июля, среда" / "Ожидаем15 июля" (после нормализации)
         m = src.match(new RegExp(
-            `ожидаем\\s*(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`,
+            `ожидаем\\s*(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`,
             'i'
         ));
-        if (m) return fmt(m[1], m[2]);
+        if (m) return fmt(m[1], m[2], m[3]);
 
         // "Ожидаемая дата: 15 июля"
         m = src.match(new RegExp(
-            `ожидаемая\\s+дата[:\\s]+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`,
+            `ожидаемая\\s+дата[:\\s]+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`,
             'i'
         ));
-        if (m) return fmt(m[1], m[2]);
+        if (m) return fmt(m[1], m[2], m[3]);
 
         // "до 27 июля включительно" / "до 27 июля"
         m = src.match(new RegExp(
-            `до\\s+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`,
+            `до\\s+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`,
             'i'
         ));
-        if (m) return fmt(m[1], m[2]);
+        if (m) return fmt(m[1], m[2], m[3]);
 
         // "15 июля" / "15 июля, среда" в контексте доставки
         if (/доставк|ожида|пункт|хран/i.test(src)) {
             m = src.match(new RegExp(
-                `(\\d{1,2})\\s+(${MONTHS_RU_NAMES})(?:\\s*,\\s*[а-яa-z]+)?`,
+                `(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}(?:\\s*,\\s*[а-яa-z]+)?`,
                 'i'
             ));
-            if (m) return fmt(m[1], m[2]);
+            if (m) return fmt(m[1], m[2], m[3]);
         }
 
         // Диагностика: дата доставки не распознана — логируем сырой текст
@@ -1219,7 +1243,7 @@
         if (s.fetchErrors) problems.push(`ошибки загрузки деталей заказов: ${s.fetchErrors}`);
         if (problems.length === 0) {
             return ['✅ Критичных проблем не обнаружено.',
-                `Активных заказов: ${s.activeOrders || 0}, из архива (месяц): ${s.archiveOrders || 0}, всего в отчёте: ${s.totalOrders || 0}.`];
+                `Активных заказов: ${s.activeOrders || 0}, из архива: ${s.archiveOrders || 0}, всего в отчёте: ${s.totalOrders || 0}.`];
         }
         return ['❌ Обнаружены проблемы:'].concat(problems.map(p => '- ' + p));
     }
@@ -1295,7 +1319,7 @@
         L(`| Найдено заказов (после дедупликации) | ${deduped.length} |`);
         if (state.reportSummary) {
             L(`| — из них с активной вкладки | ${state.reportSummary.activeOrders || 0} |`);
-            L(`| — из архива «Завершённые» (месяц) | ${state.reportSummary.archiveOrders || 0} |`);
+            L(`| — из архива «Завершённые» | ${state.reportSummary.archiveOrders || 0} |`);
         }
         L(`| Всего ошибок | ${state.errors.length} |`);
         L(`| parse-результатов (diff) | ${state.parseResults.length} |`);
@@ -2322,6 +2346,9 @@
                 jsonPayment: jsonPayment.length ? jsonPayment : undefined,
                 _dateFromLeftBlock,
                 _statusText: statusText,
+                // Год взят из текста Ozon (или дата относительная), а не угадан
+                _yearExplicit: [statusText, subtitleText, titleText].some(t =>
+                    hasExplicitYear(t) || /(^|[^а-яё])(сегодня|завтра)/i.test(t)),
                 _na,
                 _source: 'json'
             };
@@ -2580,6 +2607,7 @@
             // в return функции (см. { items, address, orderDate, deliveryDate });
             // внутри shipmentWidgets.forEach она только присваивается)
             let deliveryDate = '';
+            let deliveryYearExplicit = false;
 
             shipmentWidgets.forEach(el => {
                 const raw = el.getAttribute('data-state') || '';
@@ -2640,6 +2668,7 @@
                                 deliveryDate = parseRussianDate(statusText);
                             } catch(e) {}
                         }
+                        deliveryYearExplicit = !!deliveryDate && headerTexts.some(hasExplicitYear);
                     } catch(e) {}
 
                     // Товары в этой отправке
@@ -2720,6 +2749,7 @@
                                     qty: qty,
                                     shipmentStatus: normalizeStatus(shipmentStatus),
                                     deliveryDate: deliveryDate,
+                                    _yearExplicit: deliveryYearExplicit,
                                     paymentStatus: itemPayment,
                                     picture: picture
                                 });
@@ -2777,6 +2807,7 @@
             // Реальный селектор — диагностический: snapshot HTML + logParseResult.
             // Финальный селектор может уточняться после реального прогона (F8).
             let orderDate = '';
+            let orderYearExplicit = false;
             try {
                 const dateCandidates = [];
                 doc.querySelectorAll('.tsBody400Small, .tsBody500Medium, .tsCompactControl400Small, [class*="tsBody"], [class*="tsHeadline"]').forEach(el => {
@@ -2792,8 +2823,8 @@
                 }
                 for (const cand of dateCandidates) {
                     // Точный паттерн «от ДД месяца» (дата заказа, не доставки)
-                    const m = cand.match(new RegExp(`от\\s+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`, 'i'));
-                    if (m) { orderDate = formatDateParts(m[1], m[2]); break; }
+                    const m = cand.match(new RegExp(`от\\s+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`, 'i'));
+                    if (m) { orderDate = formatDateParts(m[1], m[2], m[3]); orderYearExplicit = !!m[3]; break; }
                     orderDate = parseRussianDate(cand);
                     if (orderDate) break;
                 }
@@ -2808,7 +2839,7 @@
                 Diagnostics.logError(orderNumber, 'fetchOrderDetails.orderDate', '', e);
             }
 
-            return { items: allItems, address: detailsAddress, orderDate, deliveryDate };
+            return { items: allItems, address: detailsAddress, orderDate, deliveryDate, orderYearExplicit, deliveryYearExplicit };
         } catch(e) {
             // AbortError не повторяем — отмена по сигналу вышестоящего кода
             if (e.name === 'AbortError') return { items: [], address: '' };
@@ -3015,17 +3046,33 @@
         return { items: [], address: '', error: 'таймаут загрузки деталей заказа' };
     }
 
-    async function enrichOrdersWithProducts(orders, onProgress) {
-        const controller = new AbortController();
+    // options.signal — остановка пользователем: оставшиеся заказы сохраняют данные
+    // из списка. options.state.blocked — Ozon начал отклонять запросы (403/429).
+    async function enrichOrdersWithProducts(orders, onProgress, options) {
+        const { signal = new AbortController().signal, state = {} } = options || {};
         // 4 одновременных запроса (было 2): вдвое быстрее на большом списке.
         // Умеренный параллелизм — не провоцирует rate-limit Ozon; при ошибке
         // срабатывает retry с backoff в fetchOrderDetails.
-        const CONCURRENCY = 4;
+        // Длинная история: медленнее и с паузами, чтобы не вызвать капчу.
+        const isLong = orders.length > 60;
+        const CONCURRENCY = isLong ? 2 : 4;
+        let rejectedInRow = 0;
 
         for (let i = 0; i < orders.length; i += CONCURRENCY) {
+            if (signal.aborted || state.blocked) {
+                const why = state.blocked
+                    ? 'детали не загружены: Ozon ограничил запросы'
+                    : 'детали не загружены: остановлено';
+                orders.slice(i).forEach(o => {
+                    o.error = why;
+                    o.items = (o.items || []).map(it => ({ ...it, name: it.name || `(${why})` }));
+                });
+                break;
+            }
+            if (isLong && i > 0) await sleepWithSignal(400 + Math.random() * 500, signal);
             const batch = orders.slice(i, i + CONCURRENCY);
             const results = await Promise.all(
-                batch.map(order => fetchOrderDetails(order.orderNumber, controller.signal))
+                batch.map(order => fetchOrderDetails(order.orderNumber, signal))
             );
             results.forEach((result, idx) => {
                 const order = orders[i + idx];
@@ -3034,6 +3081,11 @@
                 // Ошибка загрузки деталей (таймаут/HTTP после retry) — пробрасываем заказу,
                 // чтобы copyOrders/showPreview/downloadXLSX показали причину вместо статичного текста.
                 if (data.error) order.error = data.error;
+                else if (signal.aborted && list.length === 0) order.error = 'детали не загружены: остановлено';
+                rejectedInRow = /\b(403|429)\b/.test(data.error || '') ? rejectedInRow + 1 : 0;
+                if (rejectedInRow >= 6) state.blocked = true;
+                // Старые заказы: год в деталях сверяем с годом из списка
+                if (order._fromArchive) alignDetailsYears(order, data);
                 // Запасной адрес пункта выдачи со страницы orderdetails
                 if (!order.pickupPoint && data.address) {
                     order.pickupPoint = data.address;
@@ -3070,6 +3122,11 @@
                 // Fallback: дата доставки с orderlist-карточки (особенно «В пути»).
                 // Оплата: item-level из JSON orderlist → item из orderdetails → order-level fallback.
                 // При этом mergePaymentStatus не превращает unpaid→paid.
+                // Детали не загрузились — не теряем товары и цены, полученные из списка.
+                if (list.length === 0 && order.error && order.items && order.items.length > 0) {
+                    order.items = order.items.map(it => ({ ...it, name: it.name || `(${order.error})` }));
+                    return;
+                }
                 order.items = list.map((it, pi) => {
                     // Статус из JSON orderlist per‑product (точный)
                     // Маппинг: сначала по цене, затем по productIdx, затем для одного товара — любой статус
@@ -3107,7 +3164,7 @@
 // СЕКЦИЯ: src/core/archive.js
 // Загрузка ЗАВЕРШЁННЫХ заказов с архивной вкладки Ozon
 //   https://www.ozon.ru/my/orderlist?selectedTab=archive
-// и фильтрация по дате завершения («за последний месяц с текущего дня»).
+// и фильтрация по дате завершения (глубина выбирается в интерфейсе, по умолчанию 30 дней).
 //
 // Зачем: на странице «Мои заказы» две вкладки — «Актуальные»
 // (?selectedTab=active) и «Завершённые» (?selectedTab=archive).
@@ -3116,29 +3173,151 @@
 //
 // Зависимости: fetchWithTimeout (net), parseOrdersV2JSON (parse),
 //   Diagnostics; DOM: DOMParser; платформа: fetch.
-// Объявляет: ORDERS_LAST_MONTH_DAYS, filterOrdersByMonth,
-//   fetchOrdersFromTab, fetchArchiveOrders.
+// Объявляет: ORDERS_LAST_MONTH_DAYS, buildOrdersRange, filterOrdersByRange,
+//   filterOrdersByMonth, resolveArchiveYears, alignDetailsYears,
+//   extractNextPageUrl, fetchOrdersFromTab, fetchArchiveOrders.
 // ============================================================
 
-    // Глубина «последнего месяца» (дни от текущего дня).
+    // Глубина по умолчанию (дни от текущего дня).
     const ORDERS_LAST_MONTH_DAYS = 30;
 
-    // ЧИСТАЯ функция: оставить только заказы, завершённые за последние `days` дней.
-    // Дата завершения = cardDeliveryDate («20.11.2026» / «20-21.11.2026») → fallback date.
-    // Если дату распознать не удалось — заказ СОХРАНЯЕМ (lenient: лучше показать
-    // лишнее, чем молча потерять заказ). now передаётся параметром → тестируемо.
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    // Последняя дата в строке: «20.11.2026», «20–21.11.2026» → Date или null.
+    function parseDotDate(raw) {
+        const m = String(raw || '').match(/(\d{1,2})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{4})/);
+        if (!m) return null;
+        const dt = new Date(+m[3], +m[2] - 1, +m[1]);
+        return isNaN(dt.getTime()) ? null : dt;
+    }
+
+    // Дата завершения заказа: получение → запасной вариант date.
+    function orderDoneDate(o) {
+        return parseDotDate(o && (o.cardDeliveryDate || o.date));
+    }
+
+    // ЧИСТАЯ функция: выбор в интерфейсе → { from, to, label }.
+    // from/to включительно; null — без границы. key: '30' | '90' | '365' | 'all' | 'custom'.
+    function buildOrdersRange(key, fromStr, toStr, now) {
+        const ref = (now instanceof Date) ? now : new Date();
+        if (key === 'all') return { from: null, to: null, label: 'весь архив' };
+        if (key === 'custom') {
+            const parse = (s) => {
+                const m = String(s || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+                return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+            };
+            const from = parse(fromStr);
+            const to = parse(toStr);
+            if (!from && !to) throw new Error('укажите хотя бы одну дату периода');
+            if (from && to && from > to) throw new Error('дата «от» позже даты «до»');
+            const f = (d) => d.toLocaleDateString('ru-RU');
+            return { from, to, label: `${from ? 'с ' + f(from) : ''}${from && to ? ' ' : ''}${to ? 'по ' + f(to) : ''}` };
+        }
+        const days = parseInt(key, 10) || ORDERS_LAST_MONTH_DAYS;
+        const from = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() - days);
+        return { from, to: null, label: days === 365 ? 'последний год' : `последние ${days} дней` };
+    }
+
+    // ЧИСТАЯ функция: заказы в пределах периода. У заказа без даты (обычно отменённого)
+    // используется дата соседа по списку (_anchorTs). Если нет и её — заказ СОХРАНЯЕМ.
+    function filterOrdersByRange(orders, range) {
+        const { from, to } = range || {};
+        return (orders || []).filter(o => {
+            const d = orderDoneDate(o);
+            const ts = d ? d.getTime() : (o && o._anchorTs);
+            if (ts == null) return true;
+            if (from && ts < from.getTime()) return false;
+            if (to && ts > to.getTime()) return false;
+            return true;
+        });
+    }
+
+    // Последние `days` дней (оставлена для совместимости).
     function filterOrdersByMonth(orders, days, now) {
         const d = (typeof days === 'number' && days > 0) ? days : ORDERS_LAST_MONTH_DAYS;
-        const ref = (now instanceof Date) ? now : new Date();
-        const cutoff = new Date(ref.getTime() - d * 24 * 60 * 60 * 1000);
-        return (orders || []).filter(o => {
-            const raw = (o && (o.cardDeliveryDate || o.date)) || '';
-            // Первая дата в строке: «20.11.2026», диапазон «20–21.11.2026» → 21.11.2026
-            const m = String(raw).match(/(\d{1,2})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{4})/);
-            if (!m) return true;
-            const dt = new Date(+m[3], +m[2] - 1, +m[1]);
-            if (isNaN(dt.getTime())) return true;
-            return dt >= cutoff;
+        return filterOrdersByRange(orders, buildOrdersRange(String(d), '', '', now));
+    }
+
+    // Заменить год во всех датах заказа.
+    function setOrderYear(o, year) {
+        const fix = (s) => String(s || '').replace(/\d{4}$/, String(year));
+        o.date = fix(o.date);
+        o.cardDeliveryDate = fix(o.cardDeliveryDate);
+        (o.items || []).forEach(it => { it.deliveryDate = fix(it.deliveryDate); });
+    }
+
+    // Восстановление года. Ozon может писать «Получен 6 декабря» без года, и тогда
+    // парсер подставляет текущий или прошлый год. Архив идёт от новых заказов к старым,
+    // поэтому берём самый поздний год, при котором заказ не новее предыдущего.
+    // Запас 90 дней — на заказы, полученные не по порядку. Перерыв в покупках
+    // длиннее 9 месяцев без года в тексте обнаружить нельзя.
+    // ctx ({ prevTs, pending }) сохраняется между страницами. Мутирует orders.
+    function resolveArchiveYears(orders, ctx, now) {
+        const nowTs = ((now instanceof Date) ? now : new Date()).getTime();
+        ctx.pending = ctx.pending || [];
+        for (const o of orders || []) {
+            let d = orderDoneDate(o);
+            if (!d) {
+                if (ctx.prevTs == null) ctx.pending.push(o);
+                else o._anchorTs = ctx.prevTs;
+                continue;
+            }
+            if (!o._yearExplicit) {
+                const limit = ctx.prevTs == null
+                    ? nowTs + DAY_MS
+                    : Math.min(ctx.prevTs + 90 * DAY_MS, nowTs + DAY_MS);
+                let year = new Date(limit).getFullYear();
+                const at = (y) => new Date(y, d.getMonth(), d.getDate()).getTime();
+                if (at(year) > limit) year--;
+                setOrderYear(o, year);
+                o._yearInferred = true;
+                d = orderDoneDate(o);
+            }
+            ctx.prevTs = d.getTime();
+            o._anchorTs = ctx.prevTs;
+            ctx.pending.forEach(p => { p._anchorTs = ctx.prevTs; });
+            ctx.pending = [];
+        }
+        return orders;
+    }
+
+    // Страница заказа тоже может писать даты без года. Если год там указан —
+    // исправляем по нему заказ, иначе подгоняем даты деталей под дату из списка.
+    function alignDetailsYears(order, data) {
+        const done = orderDoneDate(order);
+        if (order._yearInferred && done) {
+            let year = null;
+            const delivered = data.deliveryYearExplicit && parseDotDate(data.deliveryDate);
+            const placed = data.orderYearExplicit && parseDotDate(data.orderDate);
+            if (delivered) year = delivered.getFullYear();
+            else if (placed) {
+                // Первый год, при котором получение не раньше оформления
+                year = placed.getFullYear();
+                if (new Date(year, done.getMonth(), done.getDate()) < placed) year++;
+            }
+            if (year) {
+                setOrderYear(order, year);
+                order._yearInferred = false;
+                order._anchorTs = orderDoneDate(order).getTime();
+            }
+        }
+        const anchorTs = order._anchorTs;
+        if (anchorTs == null) return;
+        const nearest = (str) => {
+            const d = parseDotDate(str);
+            if (!d) return str;
+            const base = new Date(anchorTs).getFullYear();
+            let best = base;
+            for (const y of [base - 1, base + 1]) {
+                const dist = (yy) => Math.abs(new Date(yy, d.getMonth(), d.getDate()).getTime() - anchorTs);
+                if (dist(y) < dist(best)) best = y;
+            }
+            return String(str).replace(/\d{4}$/, String(best));
+        };
+        if (!data.deliveryYearExplicit) data.deliveryDate = nearest(data.deliveryDate);
+        if (!data.orderYearExplicit) data.orderDate = nearest(data.orderDate);
+        (data.items || []).forEach(it => {
+            if (!it._yearExplicit) it.deliveryDate = nearest(it.deliveryDate);
         });
     }
 
@@ -3161,152 +3340,191 @@
         }
     }
 
-    // Fallback-источник: внутренний API Ozon. Возвращает ordersV2 или null.
-    // Сканируем widgetStates на любой ключ, чьё значение содержит ordersV2
-    // (устойчиво к переименованию виджетов orderList/orderTracking).
-    async function fetchOrdersV2FromApi(tabName) {
+    // Внутренний API Ozon: та же страница списка в JSON.
+    // Возвращает { orders, next } или null. Сканируем widgetStates на любой ключ,
+    // чьё значение содержит ordersV2 (устойчиво к переименованию виджетов).
+    async function fetchOrderlistFromApi(pageUrl, tabName, signal) {
         try {
-            const apiUrl = `/api/entrypoint-api.bx/page/json/v2?url=`
-                + encodeURIComponent(`/my/orderlist?selectedTab=${tabName}`);
-            const resp = await fetchWithTimeout(apiUrl, {
-                ms: 15000, credentials: 'include',
-                headers: { 'accept': 'application/json' }
-            });
+            const resp = await fetchWithTimeout(
+                '/api/entrypoint-api.bx/page/json/v2?url=' + encodeURIComponent(pageUrl),
+                { ms: 15000, signal, credentials: 'include', headers: { 'accept': 'application/json' } });
             if (!resp.ok) return null;
             const data = await resp.json();
-            const states = data?.widgetStates || {};
-            for (const key of Object.keys(states)) {
-                let val = states[key];
+            const states = {};
+            let orders = null;
+            for (const [key, value] of Object.entries(data?.widgetStates || {})) {
+                let val = value;
                 if (typeof val === 'string') {
-                    if (val.indexOf('ordersV2') === -1) continue;
+                    if (!/ordersV2|nextPage/.test(val)) continue;
                     try { val = JSON.parse(val); } catch(e) { continue; }
                 }
-                if (val && Array.isArray(val.ordersV2)) return val.ordersV2;
+                states[key] = val;
+                if (!orders && val && Array.isArray(val.ordersV2)) orders = val.ordersV2;
             }
-            return null;
+            return { orders, next: extractNextPageUrl({ ...data, widgetStates: states }, tabName) };
         } catch(e) {
-            Diagnostics.logError('', 'fetchOrdersV2FromApi', tabName, e);
+            Diagnostics.logError('', 'fetchOrderlistFromApi', pageUrl, e);
             return null;
         }
     }
 
-    // Извлечь URL следующей страницы (пагинация) архива.
-    // Ozon кладёт его в состояние paginator (nextPage). На странице может быть
-    // НЕСКОЛЬКО paginator-состояний (список заказов + блок рекомендаций), поэтому
-    // собираем все nextPage и возвращаем первый, который ведёт именно к списку
-    // заказов (исключаем layout_container=recommendations).
-    function extractNextPageUrl(source) {
+    // Извлечь URL следующей страницы списка заказов из объекта или HTML.
+    // На странице может быть НЕСКОЛЬКО paginator-состояний (заказы + рекомендации),
+    // поэтому берём первый nextPage, который ведёт к списку заказов нужной вкладки.
+    function extractNextPageUrl(source, tabName) {
         const nextPages = [];
         const walkObj = (obj) => {
             if (!obj || typeof obj !== 'object') return;
             if (typeof obj.nextPage === 'string') nextPages.push(obj.nextPage);
-            for (const k of Object.keys(obj)) {
-                const v = obj[k];
-                if (v && typeof v === 'object') walkObj(v);
-            }
+            for (const k of Object.keys(obj)) walkObj(obj[k]);
         };
         if (typeof source === 'object' && source !== null) {
             walkObj(source);
         } else {
+            // В HTML состояние бывает с &quot; и с экранированными кавычками (\")
+            const text = String(source || '').replace(/&quot;/g, '"').replace(/\\+"/g, '"');
             const re = /"nextPage"\s*:\s*"([^"]+)"/g;
             let m;
-            while ((m = re.exec(String(source))) !== null) nextPages.push(m[1]);
+            while ((m = re.exec(text)) !== null) nextPages.push(m[1]);
         }
         const decode = (s) => String(s)
-            .replace(/\\u002F/gi, '/')
-            .replace(/\\\//g, '/')
+            .replace(/\\+u002F/gi, '/')
+            .replace(/\\+u0026/gi, '&')
+            .replace(/\\+\//g, '/')
             .replace(/&amp;/g, '&');
         for (const raw of nextPages.map(decode)) {
             if (raw.indexOf('recommendations') !== -1) continue; // блок рекомендаций — не заказы
             if (raw.indexOf('/my/orderlist') === -1) continue;    // не список заказов
+            const tab = raw.match(/[?&]selectedTab=([^&]+)/);
+            if (tabName && tab && tab[1] !== tabName) continue;   // другая вкладка
             return raw;
         }
         return null;
     }
 
-    // Загрузить заказы с указанной вкладки («active» | «archive»).
-    // maxPages — ограничение на количество страниц (пагинация скроллом).
-    // Возвращает массив распарсенных заказов.
-    // В Diagnostics (если включён) пишет errors/parseResults — включая «ни одной
-    // карточки» на 1-й странице (чтобы по одному отчёту понять, что вкладка пуста
-    // или изменилась разметка).
-    async function fetchOrdersFromTab(tabName, maxPages) {
-        const limit = (typeof maxPages === 'number' && maxPages > 0) ? maxPages : 3;
-        let ordersArr = null;
-        let nextUrl = `/my/orderlist?selectedTab=${encodeURIComponent(tabName)}`;
-        const collected = [];
-
-        for (let page = 0; page < limit && nextUrl; page++) {
-            let html = '';
+    // Одна страница списка: HTML, при нехватке данных — API. До 3 попыток.
+    // Возвращает { orders, next, html } либо { error, blocked }.
+    async function loadOrderlistPage(url, tabName, signal) {
+        let error = '';
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) await sleepWithSignal(1500 * attempt + Math.random() * 1000, signal);
+            if (signal && signal.aborted) return { error: 'остановлено' };
             try {
-                const resp = await fetchWithTimeout(nextUrl, { ms: 15000, credentials: 'include' });
+                const resp = await fetchWithTimeout(url, { ms: 15000, signal, credentials: 'include' });
+                if (resp.status === 403) return { error: 'HTTP 403', blocked: true };
                 if (!resp.ok) {
-                    Diagnostics.logError('', 'fetchOrdersFromTab', nextUrl, `HTTP ${resp.status} ${resp.statusText}`);
-                    break;
+                    error = `HTTP ${resp.status}`;
+                    if (resp.status === 429 && attempt === 2) return { error, blocked: true };
+                    continue;
                 }
-                html = await resp.text();
+                const html = await resp.text();
+                let orders = parseOrdersV2FromHtml(html);
+                let next = extractNextPageUrl(html, tabName);
+                // Нет списка или ссылки дальше — сверяемся с API, чтобы не принять
+                // изменение разметки за конец истории.
+                if (!orders || !next) {
+                    const api = await fetchOrderlistFromApi(url, tabName, signal);
+                    if (api) {
+                        orders = orders || api.orders;
+                        next = next || api.next;
+                    }
+                }
+                if (orders) return { orders, next, html };
+                if (/captcha|antibot|challenge|доступ ограничен|не робот/i.test(html)) {
+                    return { error: 'Ozon запросил проверку (капча)', blocked: true };
+                }
+                error = 'на странице нет списка заказов';
             } catch(e) {
-                Diagnostics.logError('', 'fetchOrdersFromTab', nextUrl, e);
-                break;
-            }
-
-            // Диагностика: сырой HTML архива (анонимность/объём не важны — файл и
-            // так локальный и с персональными данными; сохраняем первые 200 КБ).
-            if (page === 0 && Diagnostics.enabled) {
-                Diagnostics.snapshotRawData(`[archive:${tabName}]`, String(html).slice(0, 200000), null, null);
-            }
-
-            ordersArr = parseOrdersV2FromHtml(html);
-            // Если в HTML state-orderList не нашёлся — пробуем API (только 1-я страница).
-            if (!ordersArr && page === 0) {
-                ordersArr = await fetchOrdersV2FromApi(tabName);
-            }
-            if (!ordersArr || ordersArr.length === 0) {
-                Diagnostics.logError('', `fetchOrdersFromTab[${tabName}].empty`,
-                    String(html).slice(0, 300),
-                    `на странице ${nextUrl} не найдено ни одной карточки заказа (state-orderList.ordersV2 пуст или отсутствует)`);
-                break;
-            }
-
-            const parsed = parseOrdersV2JSON(ordersArr);
-            collected.push(...parsed);
-            if (page === 0 && Diagnostics.enabled) {
-                Diagnostics.logSchemaNote(tabName, ordersArr);
-            }
-
-            Diagnostics.logParseResult('', `fetchOrdersFromTab[${tabName}].page${page + 1}`,
-                '/my/orderlist?selectedTab=' + tabName + ' → state-orderList.ordersV2',
-                `${parsed.length} заказов`);
-
-            // Следующая страница: только если она есть и относится к списку заказов
-            // (не к блоку рекомендаций «layout_container=recommendations»).
-            const np = extractNextPageUrl(html);
-            if (np && np.indexOf('recommendations') === -1 && np.indexOf('orderlist') !== -1) {
-                nextUrl = np;
-            } else {
-                nextUrl = null;
+                if (e.name === 'AbortError') return { error: 'остановлено' };
+                error = e.name === 'TimeoutError' ? 'таймаут' : (e.message || 'ошибка сети');
             }
         }
-
-        return collected;
+        return { error };
     }
 
-    // Публичная обёртка: подгрузить архив («Завершённые») и оставить заказы
-    // за последний месяц. Возвращает массив заказов (возможно пустой).
-    // Никогда не бросает исключение — при любой ошибке возвращает [].
-    async function fetchArchiveOrders() {
+    // Загрузить заказы вкладки («active» | «archive»), листая до конца или до даты from.
+    // options: { from, maxPages, signal, onProgress({ count, oldest }), pauseMs, now }.
+    // Возвращает { orders, pages, reason, error }, где reason:
+    //   'end' — пагинация закончилась; 'date' — дошли до from; 'limit' — maxPages;
+    //   'stopped' — остановил пользователь; 'blocked' | 'error' — загрузка прервана.
+    async function fetchOrdersFromTab(tabName, options) {
+        const { from = null, maxPages = 3000, signal, onProgress, pauseMs = 700, now } = options || {};
+        const collected = [];
+        const seenUrls = new Set();
+        const seenCards = new Set();
+        const ctx = {};
+        let oldestTs = null;
+        let olderPages = 0;
+        let pages = 0;
+        let url = `/my/orderlist?selectedTab=${encodeURIComponent(tabName)}`;
+        const done = (reason, error) => ({ orders: collected, pages, reason, error: error || '' });
+
+        while (url) {
+            if (signal && signal.aborted) return done('stopped');
+            if (pages >= maxPages) return done('limit');
+            if (seenUrls.has(url)) return done('error', 'Ozon повторно вернул ту же страницу');
+            seenUrls.add(url);
+            if (pages > 0) await sleepWithSignal(pauseMs * (1 + Math.random()), signal);
+
+            const page = await loadOrderlistPage(url, tabName, signal);
+            if (signal && signal.aborted && page.error) return done('stopped');
+            if (page.error) {
+                Diagnostics.logError('', `fetchOrdersFromTab[${tabName}]`, url, page.error);
+                return done(page.blocked ? 'blocked' : 'error', page.error);
+            }
+            pages++;
+
+            if (pages === 1 && Diagnostics.enabled) {
+                // Сырой HTML первой страницы (файл локальный; первые 200 КБ)
+                Diagnostics.snapshotRawData(`[archive:${tabName}]`, String(page.html).slice(0, 200000), null, null);
+                Diagnostics.logSchemaNote(tabName, page.orders);
+            }
+
+            let parsed = parseOrdersV2JSON(page.orders);
+            if (tabName === 'archive') resolveArchiveYears(parsed, ctx, now);
+
+            // Страницы могут пересечься, если список сдвинулся во время загрузки.
+            // Сравниваем только с ПРЕДЫДУЩИМИ страницами: внутри одной страницы
+            // одинаковые карточки — это разные отправления одного заказа.
+            const key = (o) => JSON.stringify([o.orderNumber, o._statusText,
+                (o.items || []).map(it => [it.picture, it.name, it.price])]);
+            parsed = parsed.filter(o => !seenCards.has(key(o)));
+            parsed.forEach(o => seenCards.add(key(o)));
+            collected.push(...parsed);
+            Diagnostics.logParseResult('', `fetchOrdersFromTab[${tabName}].page${pages}`, url,
+                `${parsed.length} заказов`);
+
+            const dates = parsed.map(orderDoneDate).filter(Boolean).map(d => d.getTime());
+            dates.forEach(ts => { if (oldestTs == null || ts < oldestTs) oldestTs = ts; });
+            if (onProgress) onProgress({ count: collected.length, oldest: oldestTs == null ? null : new Date(oldestTs) });
+
+            // Порядок в архиве не строго по дате получения, поэтому останавливаемся
+            // после ДВУХ страниц подряд, где всё старше начала периода.
+            if (from && dates.length > 0) {
+                olderPages = dates.every(ts => ts < from.getTime()) ? olderPages + 1 : 0;
+                if (olderPages >= 2) return done('date');
+            }
+            url = page.next;
+        }
+        return done('end');
+    }
+
+    // Загрузить архив («Завершённые») за период. Не бросает исключений.
+    // Возвращает { orders, total, reason, error }.
+    async function fetchArchiveOrders(range, options) {
+        const r = range || buildOrdersRange(String(ORDERS_LAST_MONTH_DAYS));
         try {
-            const all = await fetchOrdersFromTab('archive', 3);
-            const filtered = filterOrdersByMonth(all, ORDERS_LAST_MONTH_DAYS, new Date());
-            // Помечаем заказы как архивные — для сводки/диагностики.
-            filtered.forEach(o => { o._fromArchive = true; });
+            const res = await fetchOrdersFromTab('archive', { ...(options || {}), from: r.from });
+            const orders = filterOrdersByRange(res.orders, r);
+            // Помечаем заказы как архивные — для сверки годов и сводки.
+            orders.forEach(o => { o._fromArchive = true; });
             Diagnostics.logParseResult('', 'fetchArchiveOrders',
-                `archive (всего ${all.length}) → последние ${ORDERS_LAST_MONTH_DAYS} дней`,
-                `${filtered.length} заказов`);
-            return filtered;
+                `archive (всего ${res.orders.length}, страниц ${res.pages}, остановка: ${res.reason}) → ${r.label}`,
+                `${orders.length} заказов`);
+            return { orders, total: res.orders.length, reason: res.reason, error: res.error };
         } catch(e) {
             Diagnostics.logError('', 'fetchArchiveOrders', '', e);
-            return [];
+            return { orders: [], total: 0, reason: 'error', error: e.message || 'ошибка' };
         }
     }
 // ============================================================
@@ -3699,12 +3917,12 @@
 //   Прямых обращений к new ExcelJS.Workbook() в UI-секции НЕТ
 //   (workbook создаётся только в ядре buildXlsxWorkbook).
 // v9.43 (26–27.11.2026): кнопки собирают заказы через collectOrdersWithArchive
-//   = активная вкладка + архив «Завершённые» за последний месяц.
+//   = активная вкладка + архив «Завершённые» за период из панели (v9.44).
 // Зависимости: ядро (escapeHtml, parseOrders, dedupeOrders,
 //   enrichOrdersWithProducts, formatTSV, fetchWithTimeout,
 //   fetchArchiveOrders, detectImageType, Diagnostics, SCRIPT_VERSION);
 //   платформа (copyToClipboard, ExcelJS); DOM.
-// Объявляет: showPreview, showProgress, showToast, collectOrdersWithArchive,
+// Объявляет: showPreview, showStage, hideStage, showToast, collectOrdersWithArchive,
 //   copyOrders, downloadXLSX, buildDiagnosticsMarkdown, exportDiagnostics,
 //   addButton, init (+ внутренние helper'ы orderTotalStr, fetchImage).
 // ============================================================
@@ -3787,29 +4005,47 @@
     // ============================================================
     // 10. ПОКАЗ ПРОГРЕССА
     // ============================================================
-    function showProgress(current, total) {
+    // Панель прогресса. Если передан onStop — с кнопкой «Остановить».
+    function showStage(text, onStop) {
         let el = document.querySelector('.ozon-copy-progress');
         if (!el) {
             el = document.createElement('div');
             el.className = 'ozon-copy-progress';
-            el.innerHTML = '<div class="spinner"></div><span class="text">Загружаю названия товаров...</span>';
+            el.innerHTML = '<div class="spinner"></div><span class="text"></span>';
+            const stop = document.createElement('button');
+            stop.type = 'button';
+            stop.className = 'ozon-stop-btn';
+            stop.title = 'Остановить текущий этап. Уже загруженное сохранится в выгрузке';
+            stop.style.cssText = 'padding:6px 12px; border:1px solid #c62828; border-radius:8px; ' +
+                'background:#fff; color:#c62828; cursor:pointer; font-size:14px;';
+            stop.addEventListener('click', () => {
+                stop.disabled = true;
+                stop.textContent = 'Останавливаю...';
+                if (stop._onStop) stop._onStop();
+            });
+            el.appendChild(stop);
             document.body.appendChild(el);
         }
-        el.querySelector('.text').textContent = `📦 Загружаю товары: ${current}/${total}`;
-        if (current >= total) {
-            setTimeout(() => {
-                el.style.opacity = '0';
-                el.style.transition = 'opacity 0.3s';
-                setTimeout(() => el.remove(), 300);
-            }, 500);
+        el.querySelector('.text').textContent = text;
+        const stop = el.querySelector('.ozon-stop-btn');
+        if (stop._onStop !== onStop) {
+            stop._onStop = onStop;
+            stop.disabled = false;
+            stop.textContent = 'Остановить';
         }
+        stop.style.display = onStop ? '' : 'none';
+    }
+
+    function hideStage() {
+        const el = document.querySelector('.ozon-copy-progress');
+        if (el) el.remove();
     }
 
     // ============================================================
     // 11. КОПИРОВАНИЕ
     // ============================================================
 
-    function showToast(msg, type = 'success') {
+    function showToast(msg, type = 'success', ms = 5000) {
         const existing = document.querySelector('.ozon-copy-toast');
         if (existing) existing.remove();
 
@@ -3858,59 +4094,144 @@
         // Toast — flex-контейнер для span + button
         toast.style.display = 'flex';
         toast.style.alignItems = 'flex-start';
+        toast.style.maxWidth = 'min(520px, calc(100vw - 48px))';
+        toast.style.boxSizing = 'border-box';
 
         requestAnimationFrame(() => toast.classList.add('ozon-copy-toast--show'));
         setTimeout(() => {
             toast.classList.remove('ozon-copy-toast--show');
             setTimeout(() => toast.remove(), 300);
-        }, 5000);
+        }, ms);
     }
 
     // ============================================================
-    // 11b. СБОР ЗАКАЗОВ: активная вкладка + архив «Завершённые» (за месяц)
+    // 11b. СБОР ЗАКАЗОВ: актуальные + архив «Завершённые» за выбранный период
     // ============================================================
-    // parseOrders() читает только ОТКРЫТУЮ вкладку. Чтобы в отчёт попали и
-    // завершённые заказы, отдельно подгружаем архивную вкладку
-    // (?selectedTab=archive) и оставляем заказы за последний месяц
-    // (filterOrdersByMonth). Оба списка объединяем и дедуплицируем.
-    // Никогда не бросает исключение: если архив не загрузился — возвращаем
-    // только активные заказы.
-    async function collectOrdersWithArchive(statusCb) {
-        const active = parseOrders();
-        let archive = [];
-        try {
-            if (statusCb) statusCb('⏳ Загружаю завершённые заказы...');
-            archive = await fetchArchiveOrders();
-        } catch(e) {
-            console.warn('[Ozon Copier] Не удалось загрузить архив:', e);
-            archive = [];
-        }
-        const merged = dedupeOrders([...active, ...archive]);
-        if (archive.length > 0) {
-            console.log(`[Ozon Copier] Архив «Завершённые» (за месяц): +${archive.length} заказов`);
-        }
-        return { orders: merged, activeCount: active.length, archiveCount: archive.length };
+    let exportRunning = false;
+
+    // Период из панели. Бросает Error с понятным текстом при неверных датах.
+    function getSelectedRange() {
+        const val = (sel) => (document.querySelector(sel) || {}).value || '';
+        return buildOrdersRange(val('.ozon-period-select') || String(ORDERS_LAST_MONTH_DAYS),
+            val('.ozon-period-from'), val('.ozon-period-to'));
     }
+
+    // Загрузка архива никогда не бросает исключение: при сбое возвращаем то, что
+    // успели получить, а причину — в archive.reason / archive.error.
+    async function collectOrdersWithArchive(statusCb, range) {
+        const r = range || buildOrdersRange(String(ORDERS_LAST_MONTH_DAYS));
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        // Период целиком в прошлом («до» раньше сегодня) — актуальные заказы не нужны.
+        let active = [];
+        if (!r.to || r.to >= today) {
+            // Если открыта вкладка «Завершённые», на странице лежит начало архива:
+            // его загрузим ниже, а актуальные берём отдельным запросом.
+            const onArchive = /[?&]selectedTab=archive/.test(location.search);
+            active = onArchive
+                ? (await fetchOrdersFromTab('active', { maxPages: 3 })).orders
+                : parseOrders();
+        }
+
+        if (statusCb) statusCb('⏳ Загружаю завершённые...');
+        const stage = new AbortController();
+        const onStop = () => stage.abort();
+        showStage(`Завершённые заказы (${r.label}): начинаю загрузку`, onStop);
+        const archive = await fetchArchiveOrders(r, {
+            signal: stage.signal,
+            onProgress: ({ count, oldest }) => {
+                const upTo = oldest ? `, дошли до ${oldest.toLocaleDateString('ru-RU')}` : '';
+                showStage(`Загружено заказов: ${count}${upTo}`, onStop);
+            }
+        });
+        hideStage();
+
+        const merged = dedupeOrders([...active, ...archive.orders]);
+        console.log(`[Ozon Copier] Архив (${r.label}): ${archive.orders.length} из ${archive.total}, остановка: ${archive.reason}`);
+        return { orders: merged, activeCount: active.length, archiveCount: archive.orders.length, archive, range: r };
+    }
+
+    // Детали заказов с прогрессом и остановкой. Возвращает текст предупреждений.
+    async function loadDetails(collected, statusCb) {
+        const stage = new AbortController();
+        const onStop = () => stage.abort();
+        const state = {};
+        const total = collected.orders.length;
+        const show = (n) => {
+            statusCb(`⏳ Загружаю товары (${n}/${total})...`);
+            showStage(`📦 Загружаю товары: ${n}/${total}`, onStop);
+        };
+        show(0);
+        await enrichOrdersWithProducts(collected.orders, show, { signal: stage.signal, state });
+        hideStage();
+
+        // Год мог уточниться по странице заказа — проверяем период ещё раз.
+        const archived = collected.orders.filter(o => o._fromArchive);
+        const keep = new Set(filterOrdersByRange(archived, collected.range));
+        collected.orders = collected.orders.filter(o => !o._fromArchive || keep.has(o));
+
+        const warnings = [];
+        const a = collected.archive;
+        if (a.reason === 'stopped') warnings.push('Список остановлен вами, более старых заказов в выгрузке нет.');
+        if (a.reason === 'blocked' || a.reason === 'error') {
+            warnings.push(`Список загружен не полностью (${a.error}). Откройте Ozon, пройдите проверку, если она есть, и повторите.`);
+        }
+        if (a.reason === 'limit') warnings.push('Достигнут предел числа страниц, список может быть неполным.');
+        if (state.blocked) warnings.push('Ozon ограничил запросы, часть деталей не загружена.');
+        const failed = collected.orders.filter(o => o.error).length;
+        if (failed) warnings.push(`Без деталей: ${failed} заказов (в файле данные из списка).`);
+        const inferred = collected.orders.filter(o => o._yearInferred
+            && Date.now() - o._anchorTs > 300 * 24 * 60 * 60 * 1000).length;
+        if (inferred) warnings.push(`У ${inferred} старых заказов Ozon не указал год, он восстановлен по порядку в списке. Проверьте даты.`);
+        return warnings;
+    }
+
+    // Самый ранний заказ — чтобы было видно, докуда дошла выгрузка.
+    function oldestOrderText(orders) {
+        const ts = orders.map(orderDoneDate).filter(Boolean).map(d => d.getTime());
+        return ts.length ? `, самый ранний: ${new Date(ts.reduce((a, b) => Math.min(a, b))).toLocaleDateString('ru-RU')}` : '';
+    }
+
+    function emptyText(collected) {
+        const a = collected.archive;
+        return `❌ Заказы не найдены (${collected.range.label})` + (a.error ? `: ${a.error}` : '');
+    }
+
+    // Готовые данные, которые браузер не дал скопировать (вкладка была неактивна).
+    let pendingTsv = '';
 
     async function copyOrders() {
         const btn = document.querySelector('.ozon-copy-btn');
         if (!btn) return;
+        if (pendingTsv) {
+            if (await copyToClipboard(pendingTsv)) {
+                pendingTsv = '';
+                btn.innerHTML = '📋 Копировать заказы';
+                showToast('✅ Скопировано\n📋 Вставьте: Ctrl+V', 'success');
+            } else {
+                showToast('❌ Браузер не дал доступ к буферу обмена', 'error');
+            }
+            return;
+        }
+        if (exportRunning) { showToast('Выгрузка уже идёт', 'error'); return; }
+        exportRunning = true;
 
         btn.classList.add('ozon-copy-btn--loading');
         btn.innerHTML = '⏳ Анализирую...';
 
         try {
-            // Шаг 1: Парсим заказы активной вкладки + архив «Завершённые» (месяц).
+            // Шаг 1: Парсим заказы активной вкладки + архив за выбранный период.
             const collected = await collectOrdersWithArchive(
-                (msg) => { btn.innerHTML = msg; }
+                (msg) => { btn.innerHTML = msg; }, getSelectedRange()
             );
-            const orders = collected.orders;
+            let orders = collected.orders;
 
             if (orders.length === 0) {
                 btn.classList.remove('ozon-copy-btn--loading');
                 btn.classList.add('ozon-copy-btn--error');
                 btn.innerHTML = '❌ Не найдено';
-                showToast('❌ Заказы не найдены. Обновите страницу или проверьте вкладку "Актуальные"', 'error');
+                showToast(emptyText(collected), 'error', 10000);
                 setTimeout(() => {
                     btn.classList.remove('ozon-copy-btn--error');
                     btn.innerHTML = '📋 Копировать заказы';
@@ -3919,25 +4240,15 @@
             }
 
             // Шаг 2: Подгружаем товары с ценами
-            btn.innerHTML = `⏳ Загружаю товары (0/${orders.length})...`;
-
-            await enrichOrdersWithProducts(orders, (current, total) => {
-                btn.innerHTML = `⏳ Загружаю товары (${current}/${total})...`;
-                showProgress(current, total);
-            });
+            const warnings = await loadDetails(collected, (msg) => { btn.innerHTML = msg; });
+            orders = collected.orders;
 
             // Шаг 3: Итоговый предпросмотр
             showPreview(orders);
 
-            // Предупреждение о заказах, детали которых не удалось загрузить (таймаут/HTTP)
-            const failedCount = orders.filter(o => o.error).length;
-            if (failedCount > 0) {
-                showToast(`⚠️ ${failedCount} ${failedCount === 1 ? 'заказ' : 'заказов'} не удалось загрузить (таймаут/сеть)`, 'error');
-            }
-
             // Шаг 4: Форматируем и копируем
             const tsv = formatTSV(orders);
-            const ok = copyToClipboard(tsv);
+            const ok = await copyToClipboard(tsv);
 
             if (ok) {
                 btn.classList.remove('ozon-copy-btn--loading');
@@ -3945,14 +4256,19 @@
                 const totalItems = orders.reduce((s, o) => s + ((o.items && o.items.length) || 0), 0);
                 btn.innerHTML = `✅ ${orders.length} заказов, ${totalItems} товаров`;
 
-                showToast(`✅ Скопировано: ${orders.length} заказов, ${totalItems} товаров\n📋 Вставьте: Ctrl+V`, 'success');
+                showToast([`✅ Скопировано: ${orders.length} заказов, ${totalItems} товаров${oldestOrderText(orders)}. Вставьте: Ctrl+V`, ...warnings].join(' ⚠️ '),
+                    warnings.length ? 'error' : 'success', warnings.length ? 20000 : 5000);
 
                 setTimeout(() => {
                     btn.classList.remove('ozon-copy-btn--success');
                     btn.innerHTML = '📋 Копировать заказы';
                 }, 5000);
             } else {
-                throw new Error('Copy failed');
+                // Долгую загрузку не теряем: повторное нажатие копирует готовые данные.
+                pendingTsv = tsv;
+                btn.classList.remove('ozon-copy-btn--loading');
+                btn.innerHTML = '📋 Готово, нажмите для копирования';
+                showToast(['Данные готовы, но браузер не дал скопировать их автоматически. Нажмите синюю кнопку ещё раз.', ...warnings].join(' ⚠️ '), 'error', 20000);
             }
         } catch(err) {
             console.error('[Ozon Copier] Error:', err);
@@ -3964,6 +4280,9 @@
                 btn.classList.remove('ozon-copy-btn--error');
                 btn.innerHTML = '📋 Копировать заказы';
             }, 3000);
+        } finally {
+            exportRunning = false;
+            hideStage();
         }
     }
 
@@ -3973,20 +4292,22 @@
     async function downloadXLSX() {
         const btn = document.querySelector('.ozon-xlsx-btn');
         if (!btn) return;
+        if (exportRunning) { showToast('Выгрузка уже идёт', 'error'); return; }
+        exportRunning = true;
 
         btn.style.opacity = '0.7';
         btn.style.pointerEvents = 'none';
         btn.innerHTML = '⏳ Анализирую...';
 
         try {
-            // Шаг 1: Парсим заказы активной вкладки + архив «Завершённые» (месяц).
+            // Шаг 1: Парсим заказы активной вкладки + архив за выбранный период.
             const collected = await collectOrdersWithArchive(
-                (msg) => { btn.innerHTML = msg; }
+                (msg) => { btn.innerHTML = msg; }, getSelectedRange()
             );
-            const orders = collected.orders;
+            let orders = collected.orders;
 
             if (orders.length === 0) {
-                showToast('❌ Заказы не найдены', 'error');
+                showToast(emptyText(collected), 'error', 10000);
                 btn.style.opacity = '1';
                 btn.style.pointerEvents = 'auto';
                 btn.innerHTML = '📥 XLSX с фото';
@@ -3994,11 +4315,8 @@
             }
 
             // Шаг 2: Подгружаем товары
-            btn.innerHTML = `⏳ Загружаю товары (0/${orders.length})...`;
-            await enrichOrdersWithProducts(orders, (current, total) => {
-                btn.innerHTML = `⏳ Загружаю товары (${current}/${total})...`;
-                showProgress(current, total);
-            });
+            const warnings = await loadDetails(collected, (msg) => { btn.innerHTML = msg; });
+            orders = collected.orders;
 
             const totalItems = orders.reduce((s, o) => s + ((o.items && o.items.length) || 0), 0);
 
@@ -4016,14 +4334,21 @@
             });
 
             // Уникальные URL для скачивания
-            const uniquePics = [...new Set(allPics)];
+            const withPhotos = (document.querySelector('.ozon-period-photos') || { checked: true }).checked;
+            const uniquePics = withPhotos ? [...new Set(allPics)] : [];
             let picsDone = 0;
+            // Фото держим в памяти до сохранения. Сверх предела в файле будут ссылки,
+            // иначе на большой истории вкладка может упасть.
+            const PHOTO_LIMIT_BYTES = 150 * 1024 * 1024;
+            let photoBytes = 0;
+            const photoStage = new AbortController();
+            const onStopPhotos = () => photoStage.abort();
 
             const fetchImage = async (url) => {
                 if (imageCache.has(url)) return;
                 try {
                     // Фото: 30 с на запрос, БЕЗ retry (тяжёлые файлы, retry не поможет).
-                    const resp = await fetchWithTimeout(url, { ms: 30000 });
+                    const resp = await fetchWithTimeout(url, { ms: 30000, signal: photoStage.signal });
                     if (!resp.ok) {
                         // Диагностика: HTTP-ошибка при загрузке фото
                         Diagnostics.logImage(url, resp.status, 0, 'HTTP_ERROR',
@@ -4034,6 +4359,7 @@
                     // Определяем расширение по Content-Type/магическим байтам (fallback на URL)
                     const ext = detectImageType(buffer, url, resp.headers.get('content-type'));
                     imageCache.set(url, { buffer, extension: ext });
+                    photoBytes += buffer.byteLength;
                     // Диагностика: фото успешно скачано и закэшировано
                     Diagnostics.logImage(url, resp.status, buffer.byteLength, 'CACHED', '');
                 } catch(e) {
@@ -4048,9 +4374,17 @@
             // Скачиваем по 4 параллельно
             const CONCURRENCY = 4;
             for (let i = 0; i < uniquePics.length; i += CONCURRENCY) {
+                if (photoStage.signal.aborted || photoBytes > PHOTO_LIMIT_BYTES) break;
+                showStage(`🖼 Фото: ${i}/${uniquePics.length}`, onStopPhotos);
                 const batch = uniquePics.slice(i, i + CONCURRENCY);
                 await Promise.all(batch.map(fetchImage));
             }
+
+            if (imageCache.size < uniquePics.length) {
+                warnings.push(`Фото в файле: ${imageCache.size} из ${uniquePics.length}, вместо остальных ссылки` +
+                    (photoBytes > PHOTO_LIMIT_BYTES ? ' (предел 150 МБ).' : '.'));
+            }
+            showStage('📊 Собираю файл...');
 
             // Шаг 4: Собираем XLSX через ExcelJS (построение книги вынесено в buildXlsxWorkbook)
             btn.innerHTML = '📊 Собираю файл...';
@@ -4083,7 +4417,8 @@
             btn.style.opacity = '1';
             btn.style.pointerEvents = 'auto';
             btn.innerHTML = '📥 XLSX с фото';
-            showToast(`✅ Скачан XLSX: ${orders.length} заказов, ${totalItems} товаров, ${uniquePics.length} фото`, 'success');
+            showToast([`✅ Скачан XLSX: ${orders.length} заказов, ${totalItems} товаров, ${imageCache.size} фото${oldestOrderText(orders)}`, ...warnings].join(' ⚠️ '),
+                warnings.length ? 'error' : 'success', warnings.length ? 20000 : 5000);
 
         } catch(err) {
             console.error('[Ozon Copier] XLSX error:', err);
@@ -4091,6 +4426,9 @@
             btn.style.pointerEvents = 'auto';
             btn.innerHTML = '📥 XLSX с фото';
             showToast('❌ Ошибка создания XLSX: ' + (err.message || 'неизвестная'), 'error');
+        } finally {
+            exportRunning = false;
+            hideStage();
         }
     }
 
@@ -4103,6 +4441,8 @@
     async function exportDiagnostics() {
         const btn = document.querySelector('.ozon-diag-btn');
         if (!btn) return;
+        if (exportRunning) { showToast('Выгрузка уже идёт', 'error'); return; }
+        exportRunning = true;
 
         btn.classList.add('ozon-diag-btn--loading');
         btn.innerHTML = '⏳ Собираю данные...';
@@ -4112,7 +4452,8 @@
         Diagnostics.reset();
 
         try {
-            // Шаг 1: Парсим заказы активной вкладки + архив «Завершённые» (месяц).
+            // Шаг 1: Парсим заказы активной вкладки + архив за 30 дней
+            // (независимо от выбранного периода: отчёт хранит сырые страницы).
             btn.innerHTML = '⏳ Парсинг карточек...';
             const collected = await collectOrdersWithArchive(
                 (msg) => { btn.innerHTML = msg; }
@@ -4229,7 +4570,7 @@
                 btn.innerHTML = `⏳ Загружаю детали (0/${deduped.length})...`;
                 await enrichOrdersWithProducts(deduped, (current, total) => {
                     btn.innerHTML = `⏳ Загружаю детали (${current}/${total})...`;
-                    showProgress(current, total);
+                    showStage(`📦 Загружаю товары: ${current}/${total}`);
                 });
             }
 
@@ -4324,20 +4665,58 @@
         } finally {
             // Всегда выключаем сборщик, чтобы не влиял на обычную работу
             Diagnostics.enabled = false;
+            exportRunning = false;
+            hideStage();
         }
     }
 
     // ============================================================
     // 13. ДОБАВЛЕНИЕ КНОПОК
     // ============================================================
+    // Панель глубины выгрузки над кнопками. При загрузке страницы всегда 30 дней.
+    function addPeriodPanel() {
+        if (document.querySelector('.ozon-period')) return;
+        const panel = document.createElement('div');
+        panel.className = 'ozon-period';
+        panel.style.cssText = 'position:fixed; bottom:204px; right:24px; z-index:999999; width:232px; ' +
+            'box-sizing:border-box; padding:12px 14px; background:#fff; color:#222; border-radius:12px; ' +
+            'box-shadow:0 4px 20px rgba(0,0,0,0.15); font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;';
+        const field = 'width:100%; box-sizing:border-box; margin-top:4px; padding:6px 8px; font-size:14px; ' +
+            'color:#222; background:#fff; border:1px solid #b8bec8; border-radius:8px;';
+        panel.innerHTML = `
+            <label style="display:block">Завершённые заказы
+                <select class="ozon-period-select" style="${field}">
+                    <option value="30" selected>30 дней</option>
+                    <option value="90">90 дней</option>
+                    <option value="365">1 год</option>
+                    <option value="all">Весь архив</option>
+                    <option value="custom">Свои даты</option>
+                </select>
+            </label>
+            <div class="ozon-period-dates" style="display:none; margin-top:8px">
+                <label style="display:block">От <input type="date" class="ozon-period-from" style="${field}"></label>
+                <label style="display:block; margin-top:6px">До <input type="date" class="ozon-period-to" style="${field}"></label>
+            </div>
+            <label style="display:flex; align-items:center; gap:8px; margin-top:10px">
+                <input type="checkbox" class="ozon-period-photos" checked> Фото в Excel
+            </label>`;
+        const select = panel.querySelector('.ozon-period-select');
+        select.addEventListener('change', () => {
+            panel.querySelector('.ozon-period-dates').style.display = select.value === 'custom' ? '' : 'none';
+        });
+        document.body.appendChild(panel);
+    }
+
     function addButton() {
         if (document.querySelector('.ozon-copy-btn')) return;
+
+        addPeriodPanel();
 
         // Кнопка «Копировать TSV»
         const btn = document.createElement('button');
         btn.className = 'ozon-copy-btn';
         btn.innerHTML = '📋 Копировать заказы';
-        btn.title = 'Скопировать заказы (актуальные + завершённые за последний месяц) в буфер обмена для Яндекс Таблицы';
+        btn.title = 'Скопировать заказы (актуальные + завершённые за выбранный период) в буфер обмена для Яндекс Таблицы';
         btn.addEventListener('click', copyOrders);
         document.body.appendChild(btn);
 
@@ -4440,7 +4819,13 @@
             extractOrderNumber,
             filterOrdersByMonth,
             describeOrderSchema,
-            diagnoseReport
+            diagnoseReport,
+            buildOrdersRange,
+            filterOrdersByRange,
+            resolveArchiveYears,
+            extractNextPageUrl,
+            fetchOrdersFromTab,
+            enrichOrdersWithProducts
         };
     } else {
         init();

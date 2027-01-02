@@ -39,12 +39,12 @@ const {
     extractManifestVersion
 } = require('../build/build.js');
 
-// Ровно 27 чистых функций в гарде (17 базовых + Фаза E:
+// Ровно 33 функций в гарде (17 базовых + Фаза E:
 // parseOrdersV2JSON, formatAmount, getPath, createParseResult,
 // buildDiagnosticsMarkdown, extractAddressFromDoc; v9.43:
-// extractOrderNumber, filterOrdersByMonth, describeOrderSchema, diagnoseReport).
-test('build-integrity: гард экспортирует ровно 27 функций', () => {
-    assert.strictEqual(EXPORTS.length, 27, `ожидалось 27 экспортов, получено ${EXPORTS.length}`);
+// extractOrderNumber, filterOrdersByMonth, describeOrderSchema, diagnoseReport; v9.44: 6 функций глубины архива).
+test('build-integrity: гард экспортирует ровно 33 функции', () => {
+    assert.strictEqual(EXPORTS.length, 33, `ожидалось 33 экспортов, получено ${EXPORTS.length}`);
 });
 
 test('build-integrity: оба артефакта существуют в dist/ (после npm run build)', () => {
@@ -83,7 +83,7 @@ test('build-integrity: SCRIPT_VERSION едина во всех источник�
         'version в файле dist/extension/manifest.json не совпадает');
 });
 
-test('build-integrity: все 27 функций гарда присутствуют в обоих собранных файлах', () => {
+test('build-integrity: все 33 функции гарда присутствуют в обоих собранных файлах', () => {
     const userScript = require('../dist/ozon-orders-copier.user.js');
     const extension = require('../dist/extension/content.js');
 
