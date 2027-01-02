@@ -31,6 +31,20 @@
         return base + Math.random() * 200;
     }
 
+    // Пауза, которую прерывает signal. Не бросает исключение.
+    function sleepWithSignal(ms, signal) {
+        return new Promise(resolve => {
+            if (signal && signal.aborted) return resolve();
+            const done = () => {
+                clearTimeout(timer);
+                if (signal) signal.removeEventListener('abort', done);
+                resolve();
+            };
+            const timer = setTimeout(done, ms);
+            if (signal) signal.addEventListener('abort', done, { once: true });
+        });
+    }
+
     // Чистое извлечение номера заказа из COMPOSER_ACTION-ссылки (base64 data-параметр).
     // Возвращает номер вида "58957649-0583" (общий префикс postings[0]) или null.
     // Устойчив к URL-кодированию (%3D, %2B) и символу «+» — легальному символу base64.

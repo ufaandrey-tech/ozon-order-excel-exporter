@@ -22,6 +22,16 @@
     };
     const MONTHS_RU_NAMES = Object.keys(MONTHS_RU).join('|');
 
+    // Необязательный год после месяца: «6 июля 2019», «6 июля 2019 г.».
+    // Не принимаем за год сумму или количество: «6 июля 2050 ₽».
+    const YEAR_RU_OPT = '(?:\\s+(20\\d{2})(?!\\d|\\s*₽|\\s*шт))?';
+
+    // Есть ли в тексте дата, год которой не нужно угадывать.
+    function hasExplicitYear(text) {
+        return new RegExp(`\\d{1,2}\\s+(?:${MONTHS_RU_NAMES})\\s+20\\d{2}(?!\\d|\\s*₽|\\s*шт)`, 'i')
+            .test(String(text || '').replace(/\u00a0/g, ' '));
+    }
+
     // Год ДАТЫ ЗАКАЗА: «Получен 6 декабря» в январе → прошлый год.
     // Заказ не может быть из будущего: месяц > текущего → год − 1.
     function yearForOrderMonth(monthNum) {
@@ -51,11 +61,11 @@
         return year;
     }
 
-    function formatDateParts(day, monthName) {
+    function formatDateParts(day, monthName, explicitYear) {
         const month = MONTHS_RU[String(monthName).toLowerCase()] || '';
         if (!month) return '';
         const d = String(day).padStart(2, '0');
-        const year = yearForOrderMonth(month);
+        const year = explicitYear || yearForOrderMonth(month);
         return `${d}.${month}.${year}`;
     }
 
@@ -64,10 +74,10 @@
         // Только явная дата в статусе вида "Получен 6 июля" / "6 июля" —
         // НЕ использовать для всего текста карточки (там «хранится до…»).
         const m = text.match(new RegExp(
-            `(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`,
+            `(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`,
             'i'
         ));
-        if (m) return formatDateParts(m[1], m[2]);
+        if (m) return formatDateParts(m[1], m[2], m[3]);
         return '';
     }
 
@@ -93,11 +103,11 @@
 
         // Год доставки — контекстный (Вариант C): маркеры прошлого/будущего в statusText.
         // statusText = ИСХОДНЫЙ текст (text), а не нормализованный src.
-        const fmt = (day, monthName) => {
+        const fmt = (day, monthName, explicitYear) => {
             const month = MONTHS_RU[String(monthName).toLowerCase()] || '';
             if (!month) return '';
             const d = String(day).padStart(2, '0');
-            const year = yearForDeliveryMonth(month, text);
+            const year = explicitYear || yearForDeliveryMonth(month, text);
             return `${d}.${month}.${year}`;
         };
         const fmtDate = (dt) => {
@@ -118,12 +128,12 @@
 
         // Диапазон: "с 17 до 18 июля" / "17 - 18 июля" / "17–18 июля"
         let m = src.match(new RegExp(
-            `(?:с\\s+)?(\\d{1,2})\\s*(?:[-–—]|до)\\s*(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`,
+            `(?:с\\s+)?(\\d{1,2})\\s*(?:[-–—]|до)\\s*(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`,
             'i'
         ));
         if (m) {
             const month = MONTHS_RU[m[3].toLowerCase()] || '01';
-            const year = yearForDeliveryMonth(month, text);
+            const year = m[4] || yearForDeliveryMonth(month, text);
             const d1 = String(m[1]).padStart(2, '0');
             const d2 = String(m[2]).padStart(2, '0');
             if (d1 === d2) return `${d1}.${month}.${year}`;
@@ -132,32 +142,32 @@
 
         // "Ожидаем 15 июля, среда" / "Ожидаем15 июля" (после нормализации)
         m = src.match(new RegExp(
-            `ожидаем\\s*(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`,
+            `ожидаем\\s*(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`,
             'i'
         ));
-        if (m) return fmt(m[1], m[2]);
+        if (m) return fmt(m[1], m[2], m[3]);
 
         // "Ожидаемая дата: 15 июля"
         m = src.match(new RegExp(
-            `ожидаемая\\s+дата[:\\s]+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`,
+            `ожидаемая\\s+дата[:\\s]+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`,
             'i'
         ));
-        if (m) return fmt(m[1], m[2]);
+        if (m) return fmt(m[1], m[2], m[3]);
 
         // "до 27 июля включительно" / "до 27 июля"
         m = src.match(new RegExp(
-            `до\\s+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})`,
+            `до\\s+(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}`,
             'i'
         ));
-        if (m) return fmt(m[1], m[2]);
+        if (m) return fmt(m[1], m[2], m[3]);
 
         // "15 июля" / "15 июля, среда" в контексте доставки
         if (/доставк|ожида|пункт|хран/i.test(src)) {
             m = src.match(new RegExp(
-                `(\\d{1,2})\\s+(${MONTHS_RU_NAMES})(?:\\s*,\\s*[а-яa-z]+)?`,
+                `(\\d{1,2})\\s+(${MONTHS_RU_NAMES})${YEAR_RU_OPT}(?:\\s*,\\s*[а-яa-z]+)?`,
                 'i'
             ));
-            if (m) return fmt(m[1], m[2]);
+            if (m) return fmt(m[1], m[2], m[3]);
         }
 
         // Диагностика: дата доставки не распознана — логируем сырой текст

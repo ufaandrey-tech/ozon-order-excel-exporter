@@ -19,12 +19,12 @@
 //   Прямых обращений к new ExcelJS.Workbook() в UI-секции НЕТ
 //   (workbook создаётся только в ядре buildXlsxWorkbook).
 // v9.43 (26–27.11.2026): кнопки собирают заказы через collectOrdersWithArchive
-//   = активная вкладка + архив «Завершённые» за последний месяц.
+//   = активная вкладка + архив «Завершённые» за период из панели (v9.44).
 // Зависимости: ядро (escapeHtml, parseOrders, dedupeOrders,
 //   enrichOrdersWithProducts, formatTSV, fetchWithTimeout,
 //   fetchArchiveOrders, detectImageType, Diagnostics, SCRIPT_VERSION);
 //   платформа (copyToClipboard, ExcelJS); DOM.
-// Объявляет: showPreview, showProgress, showToast, collectOrdersWithArchive,
+// Объявляет: showPreview, showStage, hideStage, showToast, collectOrdersWithArchive,
 //   copyOrders, downloadXLSX, buildDiagnosticsMarkdown, exportDiagnostics,
 //   addButton, init (+ внутренние helper'ы orderTotalStr, fetchImage).
 // ============================================================
@@ -107,29 +107,47 @@
     // ============================================================
     // 10. ПОКАЗ ПРОГРЕССА
     // ============================================================
-    function showProgress(current, total) {
+    // Панель прогресса. Если передан onStop — с кнопкой «Остановить».
+    function showStage(text, onStop) {
         let el = document.querySelector('.ozon-copy-progress');
         if (!el) {
             el = document.createElement('div');
             el.className = 'ozon-copy-progress';
-            el.innerHTML = '<div class="spinner"></div><span class="text">Загружаю названия товаров...</span>';
+            el.innerHTML = '<div class="spinner"></div><span class="text"></span>';
+            const stop = document.createElement('button');
+            stop.type = 'button';
+            stop.className = 'ozon-stop-btn';
+            stop.title = 'Остановить текущий этап. Уже загруженное сохранится в выгрузке';
+            stop.style.cssText = 'padding:6px 12px; border:1px solid #c62828; border-radius:8px; ' +
+                'background:#fff; color:#c62828; cursor:pointer; font-size:14px;';
+            stop.addEventListener('click', () => {
+                stop.disabled = true;
+                stop.textContent = 'Останавливаю...';
+                if (stop._onStop) stop._onStop();
+            });
+            el.appendChild(stop);
             document.body.appendChild(el);
         }
-        el.querySelector('.text').textContent = `📦 Загружаю товары: ${current}/${total}`;
-        if (current >= total) {
-            setTimeout(() => {
-                el.style.opacity = '0';
-                el.style.transition = 'opacity 0.3s';
-                setTimeout(() => el.remove(), 300);
-            }, 500);
+        el.querySelector('.text').textContent = text;
+        const stop = el.querySelector('.ozon-stop-btn');
+        if (stop._onStop !== onStop) {
+            stop._onStop = onStop;
+            stop.disabled = false;
+            stop.textContent = 'Остановить';
         }
+        stop.style.display = onStop ? '' : 'none';
+    }
+
+    function hideStage() {
+        const el = document.querySelector('.ozon-copy-progress');
+        if (el) el.remove();
     }
 
     // ============================================================
     // 11. КОПИРОВАНИЕ
     // ============================================================
 
-    function showToast(msg, type = 'success') {
+    function showToast(msg, type = 'success', ms = 5000) {
         const existing = document.querySelector('.ozon-copy-toast');
         if (existing) existing.remove();
 
@@ -178,59 +196,144 @@
         // Toast — flex-контейнер для span + button
         toast.style.display = 'flex';
         toast.style.alignItems = 'flex-start';
+        toast.style.maxWidth = 'min(520px, calc(100vw - 48px))';
+        toast.style.boxSizing = 'border-box';
 
         requestAnimationFrame(() => toast.classList.add('ozon-copy-toast--show'));
         setTimeout(() => {
             toast.classList.remove('ozon-copy-toast--show');
             setTimeout(() => toast.remove(), 300);
-        }, 5000);
+        }, ms);
     }
 
     // ============================================================
-    // 11b. СБОР ЗАКАЗОВ: активная вкладка + архив «Завершённые» (за месяц)
+    // 11b. СБОР ЗАКАЗОВ: актуальные + архив «Завершённые» за выбранный период
     // ============================================================
-    // parseOrders() читает только ОТКРЫТУЮ вкладку. Чтобы в отчёт попали и
-    // завершённые заказы, отдельно подгружаем архивную вкладку
-    // (?selectedTab=archive) и оставляем заказы за последний месяц
-    // (filterOrdersByMonth). Оба списка объединяем и дедуплицируем.
-    // Никогда не бросает исключение: если архив не загрузился — возвращаем
-    // только активные заказы.
-    async function collectOrdersWithArchive(statusCb) {
-        const active = parseOrders();
-        let archive = [];
-        try {
-            if (statusCb) statusCb('⏳ Загружаю завершённые заказы...');
-            archive = await fetchArchiveOrders();
-        } catch(e) {
-            console.warn('[Ozon Copier] Не удалось загрузить архив:', e);
-            archive = [];
-        }
-        const merged = dedupeOrders([...active, ...archive]);
-        if (archive.length > 0) {
-            console.log(`[Ozon Copier] Архив «Завершённые» (за месяц): +${archive.length} заказов`);
-        }
-        return { orders: merged, activeCount: active.length, archiveCount: archive.length };
+    let exportRunning = false;
+
+    // Период из панели. Бросает Error с понятным текстом при неверных датах.
+    function getSelectedRange() {
+        const val = (sel) => (document.querySelector(sel) || {}).value || '';
+        return buildOrdersRange(val('.ozon-period-select') || String(ORDERS_LAST_MONTH_DAYS),
+            val('.ozon-period-from'), val('.ozon-period-to'));
     }
+
+    // Загрузка архива никогда не бросает исключение: при сбое возвращаем то, что
+    // успели получить, а причину — в archive.reason / archive.error.
+    async function collectOrdersWithArchive(statusCb, range) {
+        const r = range || buildOrdersRange(String(ORDERS_LAST_MONTH_DAYS));
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        // Период целиком в прошлом («до» раньше сегодня) — актуальные заказы не нужны.
+        let active = [];
+        if (!r.to || r.to >= today) {
+            // Если открыта вкладка «Завершённые», на странице лежит начало архива:
+            // его загрузим ниже, а актуальные берём отдельным запросом.
+            const onArchive = /[?&]selectedTab=archive/.test(location.search);
+            active = onArchive
+                ? (await fetchOrdersFromTab('active', { maxPages: 3 })).orders
+                : parseOrders();
+        }
+
+        if (statusCb) statusCb('⏳ Загружаю завершённые...');
+        const stage = new AbortController();
+        const onStop = () => stage.abort();
+        showStage(`Завершённые заказы (${r.label}): начинаю загрузку`, onStop);
+        const archive = await fetchArchiveOrders(r, {
+            signal: stage.signal,
+            onProgress: ({ count, oldest }) => {
+                const upTo = oldest ? `, дошли до ${oldest.toLocaleDateString('ru-RU')}` : '';
+                showStage(`Загружено заказов: ${count}${upTo}`, onStop);
+            }
+        });
+        hideStage();
+
+        const merged = dedupeOrders([...active, ...archive.orders]);
+        console.log(`[Ozon Copier] Архив (${r.label}): ${archive.orders.length} из ${archive.total}, остановка: ${archive.reason}`);
+        return { orders: merged, activeCount: active.length, archiveCount: archive.orders.length, archive, range: r };
+    }
+
+    // Детали заказов с прогрессом и остановкой. Возвращает текст предупреждений.
+    async function loadDetails(collected, statusCb) {
+        const stage = new AbortController();
+        const onStop = () => stage.abort();
+        const state = {};
+        const total = collected.orders.length;
+        const show = (n) => {
+            statusCb(`⏳ Загружаю товары (${n}/${total})...`);
+            showStage(`📦 Загружаю товары: ${n}/${total}`, onStop);
+        };
+        show(0);
+        await enrichOrdersWithProducts(collected.orders, show, { signal: stage.signal, state });
+        hideStage();
+
+        // Год мог уточниться по странице заказа — проверяем период ещё раз.
+        const archived = collected.orders.filter(o => o._fromArchive);
+        const keep = new Set(filterOrdersByRange(archived, collected.range));
+        collected.orders = collected.orders.filter(o => !o._fromArchive || keep.has(o));
+
+        const warnings = [];
+        const a = collected.archive;
+        if (a.reason === 'stopped') warnings.push('Список остановлен вами, более старых заказов в выгрузке нет.');
+        if (a.reason === 'blocked' || a.reason === 'error') {
+            warnings.push(`Список загружен не полностью (${a.error}). Откройте Ozon, пройдите проверку, если она есть, и повторите.`);
+        }
+        if (a.reason === 'limit') warnings.push('Достигнут предел числа страниц, список может быть неполным.');
+        if (state.blocked) warnings.push('Ozon ограничил запросы, часть деталей не загружена.');
+        const failed = collected.orders.filter(o => o.error).length;
+        if (failed) warnings.push(`Без деталей: ${failed} заказов (в файле данные из списка).`);
+        const inferred = collected.orders.filter(o => o._yearInferred
+            && Date.now() - o._anchorTs > 300 * 24 * 60 * 60 * 1000).length;
+        if (inferred) warnings.push(`У ${inferred} старых заказов Ozon не указал год, он восстановлен по порядку в списке. Проверьте даты.`);
+        return warnings;
+    }
+
+    // Самый ранний заказ — чтобы было видно, докуда дошла выгрузка.
+    function oldestOrderText(orders) {
+        const ts = orders.map(orderDoneDate).filter(Boolean).map(d => d.getTime());
+        return ts.length ? `, самый ранний: ${new Date(ts.reduce((a, b) => Math.min(a, b))).toLocaleDateString('ru-RU')}` : '';
+    }
+
+    function emptyText(collected) {
+        const a = collected.archive;
+        return `❌ Заказы не найдены (${collected.range.label})` + (a.error ? `: ${a.error}` : '');
+    }
+
+    // Готовые данные, которые браузер не дал скопировать (вкладка была неактивна).
+    let pendingTsv = '';
 
     async function copyOrders() {
         const btn = document.querySelector('.ozon-copy-btn');
         if (!btn) return;
+        if (pendingTsv) {
+            if (await copyToClipboard(pendingTsv)) {
+                pendingTsv = '';
+                btn.innerHTML = '📋 Копировать заказы';
+                showToast('✅ Скопировано\n📋 Вставьте: Ctrl+V', 'success');
+            } else {
+                showToast('❌ Браузер не дал доступ к буферу обмена', 'error');
+            }
+            return;
+        }
+        if (exportRunning) { showToast('Выгрузка уже идёт', 'error'); return; }
+        exportRunning = true;
 
         btn.classList.add('ozon-copy-btn--loading');
         btn.innerHTML = '⏳ Анализирую...';
 
         try {
-            // Шаг 1: Парсим заказы активной вкладки + архив «Завершённые» (месяц).
+            // Шаг 1: Парсим заказы активной вкладки + архив за выбранный период.
             const collected = await collectOrdersWithArchive(
-                (msg) => { btn.innerHTML = msg; }
+                (msg) => { btn.innerHTML = msg; }, getSelectedRange()
             );
-            const orders = collected.orders;
+            let orders = collected.orders;
 
             if (orders.length === 0) {
                 btn.classList.remove('ozon-copy-btn--loading');
                 btn.classList.add('ozon-copy-btn--error');
                 btn.innerHTML = '❌ Не найдено';
-                showToast('❌ Заказы не найдены. Обновите страницу или проверьте вкладку "Актуальные"', 'error');
+                showToast(emptyText(collected), 'error', 10000);
                 setTimeout(() => {
                     btn.classList.remove('ozon-copy-btn--error');
                     btn.innerHTML = '📋 Копировать заказы';
@@ -239,25 +342,15 @@
             }
 
             // Шаг 2: Подгружаем товары с ценами
-            btn.innerHTML = `⏳ Загружаю товары (0/${orders.length})...`;
-
-            await enrichOrdersWithProducts(orders, (current, total) => {
-                btn.innerHTML = `⏳ Загружаю товары (${current}/${total})...`;
-                showProgress(current, total);
-            });
+            const warnings = await loadDetails(collected, (msg) => { btn.innerHTML = msg; });
+            orders = collected.orders;
 
             // Шаг 3: Итоговый предпросмотр
             showPreview(orders);
 
-            // Предупреждение о заказах, детали которых не удалось загрузить (таймаут/HTTP)
-            const failedCount = orders.filter(o => o.error).length;
-            if (failedCount > 0) {
-                showToast(`⚠️ ${failedCount} ${failedCount === 1 ? 'заказ' : 'заказов'} не удалось загрузить (таймаут/сеть)`, 'error');
-            }
-
             // Шаг 4: Форматируем и копируем
             const tsv = formatTSV(orders);
-            const ok = copyToClipboard(tsv);
+            const ok = await copyToClipboard(tsv);
 
             if (ok) {
                 btn.classList.remove('ozon-copy-btn--loading');
@@ -265,14 +358,19 @@
                 const totalItems = orders.reduce((s, o) => s + ((o.items && o.items.length) || 0), 0);
                 btn.innerHTML = `✅ ${orders.length} заказов, ${totalItems} товаров`;
 
-                showToast(`✅ Скопировано: ${orders.length} заказов, ${totalItems} товаров\n📋 Вставьте: Ctrl+V`, 'success');
+                showToast([`✅ Скопировано: ${orders.length} заказов, ${totalItems} товаров${oldestOrderText(orders)}. Вставьте: Ctrl+V`, ...warnings].join(' ⚠️ '),
+                    warnings.length ? 'error' : 'success', warnings.length ? 20000 : 5000);
 
                 setTimeout(() => {
                     btn.classList.remove('ozon-copy-btn--success');
                     btn.innerHTML = '📋 Копировать заказы';
                 }, 5000);
             } else {
-                throw new Error('Copy failed');
+                // Долгую загрузку не теряем: повторное нажатие копирует готовые данные.
+                pendingTsv = tsv;
+                btn.classList.remove('ozon-copy-btn--loading');
+                btn.innerHTML = '📋 Готово, нажмите для копирования';
+                showToast(['Данные готовы, но браузер не дал скопировать их автоматически. Нажмите синюю кнопку ещё раз.', ...warnings].join(' ⚠️ '), 'error', 20000);
             }
         } catch(err) {
             console.error('[Ozon Copier] Error:', err);
@@ -284,6 +382,9 @@
                 btn.classList.remove('ozon-copy-btn--error');
                 btn.innerHTML = '📋 Копировать заказы';
             }, 3000);
+        } finally {
+            exportRunning = false;
+            hideStage();
         }
     }
 
@@ -293,20 +394,22 @@
     async function downloadXLSX() {
         const btn = document.querySelector('.ozon-xlsx-btn');
         if (!btn) return;
+        if (exportRunning) { showToast('Выгрузка уже идёт', 'error'); return; }
+        exportRunning = true;
 
         btn.style.opacity = '0.7';
         btn.style.pointerEvents = 'none';
         btn.innerHTML = '⏳ Анализирую...';
 
         try {
-            // Шаг 1: Парсим заказы активной вкладки + архив «Завершённые» (месяц).
+            // Шаг 1: Парсим заказы активной вкладки + архив за выбранный период.
             const collected = await collectOrdersWithArchive(
-                (msg) => { btn.innerHTML = msg; }
+                (msg) => { btn.innerHTML = msg; }, getSelectedRange()
             );
-            const orders = collected.orders;
+            let orders = collected.orders;
 
             if (orders.length === 0) {
-                showToast('❌ Заказы не найдены', 'error');
+                showToast(emptyText(collected), 'error', 10000);
                 btn.style.opacity = '1';
                 btn.style.pointerEvents = 'auto';
                 btn.innerHTML = '📥 XLSX с фото';
@@ -314,11 +417,8 @@
             }
 
             // Шаг 2: Подгружаем товары
-            btn.innerHTML = `⏳ Загружаю товары (0/${orders.length})...`;
-            await enrichOrdersWithProducts(orders, (current, total) => {
-                btn.innerHTML = `⏳ Загружаю товары (${current}/${total})...`;
-                showProgress(current, total);
-            });
+            const warnings = await loadDetails(collected, (msg) => { btn.innerHTML = msg; });
+            orders = collected.orders;
 
             const totalItems = orders.reduce((s, o) => s + ((o.items && o.items.length) || 0), 0);
 
@@ -336,14 +436,21 @@
             });
 
             // Уникальные URL для скачивания
-            const uniquePics = [...new Set(allPics)];
+            const withPhotos = (document.querySelector('.ozon-period-photos') || { checked: true }).checked;
+            const uniquePics = withPhotos ? [...new Set(allPics)] : [];
             let picsDone = 0;
+            // Фото держим в памяти до сохранения. Сверх предела в файле будут ссылки,
+            // иначе на большой истории вкладка может упасть.
+            const PHOTO_LIMIT_BYTES = 150 * 1024 * 1024;
+            let photoBytes = 0;
+            const photoStage = new AbortController();
+            const onStopPhotos = () => photoStage.abort();
 
             const fetchImage = async (url) => {
                 if (imageCache.has(url)) return;
                 try {
                     // Фото: 30 с на запрос, БЕЗ retry (тяжёлые файлы, retry не поможет).
-                    const resp = await fetchWithTimeout(url, { ms: 30000 });
+                    const resp = await fetchWithTimeout(url, { ms: 30000, signal: photoStage.signal });
                     if (!resp.ok) {
                         // Диагностика: HTTP-ошибка при загрузке фото
                         Diagnostics.logImage(url, resp.status, 0, 'HTTP_ERROR',
@@ -354,6 +461,7 @@
                     // Определяем расширение по Content-Type/магическим байтам (fallback на URL)
                     const ext = detectImageType(buffer, url, resp.headers.get('content-type'));
                     imageCache.set(url, { buffer, extension: ext });
+                    photoBytes += buffer.byteLength;
                     // Диагностика: фото успешно скачано и закэшировано
                     Diagnostics.logImage(url, resp.status, buffer.byteLength, 'CACHED', '');
                 } catch(e) {
@@ -368,9 +476,17 @@
             // Скачиваем по 4 параллельно
             const CONCURRENCY = 4;
             for (let i = 0; i < uniquePics.length; i += CONCURRENCY) {
+                if (photoStage.signal.aborted || photoBytes > PHOTO_LIMIT_BYTES) break;
+                showStage(`🖼 Фото: ${i}/${uniquePics.length}`, onStopPhotos);
                 const batch = uniquePics.slice(i, i + CONCURRENCY);
                 await Promise.all(batch.map(fetchImage));
             }
+
+            if (imageCache.size < uniquePics.length) {
+                warnings.push(`Фото в файле: ${imageCache.size} из ${uniquePics.length}, вместо остальных ссылки` +
+                    (photoBytes > PHOTO_LIMIT_BYTES ? ' (предел 150 МБ).' : '.'));
+            }
+            showStage('📊 Собираю файл...');
 
             // Шаг 4: Собираем XLSX через ExcelJS (построение книги вынесено в buildXlsxWorkbook)
             btn.innerHTML = '📊 Собираю файл...';
@@ -403,7 +519,8 @@
             btn.style.opacity = '1';
             btn.style.pointerEvents = 'auto';
             btn.innerHTML = '📥 XLSX с фото';
-            showToast(`✅ Скачан XLSX: ${orders.length} заказов, ${totalItems} товаров, ${uniquePics.length} фото`, 'success');
+            showToast([`✅ Скачан XLSX: ${orders.length} заказов, ${totalItems} товаров, ${imageCache.size} фото${oldestOrderText(orders)}`, ...warnings].join(' ⚠️ '),
+                warnings.length ? 'error' : 'success', warnings.length ? 20000 : 5000);
 
         } catch(err) {
             console.error('[Ozon Copier] XLSX error:', err);
@@ -411,6 +528,9 @@
             btn.style.pointerEvents = 'auto';
             btn.innerHTML = '📥 XLSX с фото';
             showToast('❌ Ошибка создания XLSX: ' + (err.message || 'неизвестная'), 'error');
+        } finally {
+            exportRunning = false;
+            hideStage();
         }
     }
 
@@ -423,6 +543,8 @@
     async function exportDiagnostics() {
         const btn = document.querySelector('.ozon-diag-btn');
         if (!btn) return;
+        if (exportRunning) { showToast('Выгрузка уже идёт', 'error'); return; }
+        exportRunning = true;
 
         btn.classList.add('ozon-diag-btn--loading');
         btn.innerHTML = '⏳ Собираю данные...';
@@ -432,7 +554,8 @@
         Diagnostics.reset();
 
         try {
-            // Шаг 1: Парсим заказы активной вкладки + архив «Завершённые» (месяц).
+            // Шаг 1: Парсим заказы активной вкладки + архив за 30 дней
+            // (независимо от выбранного периода: отчёт хранит сырые страницы).
             btn.innerHTML = '⏳ Парсинг карточек...';
             const collected = await collectOrdersWithArchive(
                 (msg) => { btn.innerHTML = msg; }
@@ -549,7 +672,7 @@
                 btn.innerHTML = `⏳ Загружаю детали (0/${deduped.length})...`;
                 await enrichOrdersWithProducts(deduped, (current, total) => {
                     btn.innerHTML = `⏳ Загружаю детали (${current}/${total})...`;
-                    showProgress(current, total);
+                    showStage(`📦 Загружаю товары: ${current}/${total}`);
                 });
             }
 
@@ -644,20 +767,58 @@
         } finally {
             // Всегда выключаем сборщик, чтобы не влиял на обычную работу
             Diagnostics.enabled = false;
+            exportRunning = false;
+            hideStage();
         }
     }
 
     // ============================================================
     // 13. ДОБАВЛЕНИЕ КНОПОК
     // ============================================================
+    // Панель глубины выгрузки над кнопками. При загрузке страницы всегда 30 дней.
+    function addPeriodPanel() {
+        if (document.querySelector('.ozon-period')) return;
+        const panel = document.createElement('div');
+        panel.className = 'ozon-period';
+        panel.style.cssText = 'position:fixed; bottom:204px; right:24px; z-index:999999; width:232px; ' +
+            'box-sizing:border-box; padding:12px 14px; background:#fff; color:#222; border-radius:12px; ' +
+            'box-shadow:0 4px 20px rgba(0,0,0,0.15); font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;';
+        const field = 'width:100%; box-sizing:border-box; margin-top:4px; padding:6px 8px; font-size:14px; ' +
+            'color:#222; background:#fff; border:1px solid #b8bec8; border-radius:8px;';
+        panel.innerHTML = `
+            <label style="display:block">Завершённые заказы
+                <select class="ozon-period-select" style="${field}">
+                    <option value="30" selected>30 дней</option>
+                    <option value="90">90 дней</option>
+                    <option value="365">1 год</option>
+                    <option value="all">Весь архив</option>
+                    <option value="custom">Свои даты</option>
+                </select>
+            </label>
+            <div class="ozon-period-dates" style="display:none; margin-top:8px">
+                <label style="display:block">От <input type="date" class="ozon-period-from" style="${field}"></label>
+                <label style="display:block; margin-top:6px">До <input type="date" class="ozon-period-to" style="${field}"></label>
+            </div>
+            <label style="display:flex; align-items:center; gap:8px; margin-top:10px">
+                <input type="checkbox" class="ozon-period-photos" checked> Фото в Excel
+            </label>`;
+        const select = panel.querySelector('.ozon-period-select');
+        select.addEventListener('change', () => {
+            panel.querySelector('.ozon-period-dates').style.display = select.value === 'custom' ? '' : 'none';
+        });
+        document.body.appendChild(panel);
+    }
+
     function addButton() {
         if (document.querySelector('.ozon-copy-btn')) return;
+
+        addPeriodPanel();
 
         // Кнопка «Копировать TSV»
         const btn = document.createElement('button');
         btn.className = 'ozon-copy-btn';
         btn.innerHTML = '📋 Копировать заказы';
-        btn.title = 'Скопировать заказы (актуальные + завершённые за последний месяц) в буфер обмена для Яндекс Таблицы';
+        btn.title = 'Скопировать заказы (актуальные + завершённые за выбранный период) в буфер обмена для Яндекс Таблицы';
         btn.addEventListener('click', copyOrders);
         document.body.appendChild(btn);
 

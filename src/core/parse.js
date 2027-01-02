@@ -773,6 +773,9 @@
                 jsonPayment: jsonPayment.length ? jsonPayment : undefined,
                 _dateFromLeftBlock,
                 _statusText: statusText,
+                // Год взят из текста Ozon (или дата относительная), а не угадан
+                _yearExplicit: [statusText, subtitleText, titleText].some(t =>
+                    hasExplicitYear(t) || /(^|[^а-яё])(сегодня|завтра)/i.test(t)),
                 _na,
                 _source: 'json'
             };

@@ -60,7 +60,9 @@ const EXPORT_GROUPS = [
     ['dedupeOrders', 'fetchWithTimeout', 'fetchOrderDetails', 'extractAddressFromDoc'],
     ['parseOrdersV2JSON', 'formatAmount', 'getPath', 'createParseResult', 'buildDiagnosticsMarkdown'],
     ['detectImageType', 'extractComposerAction', 'buildXlsxWorkbook', 'downloadXLSX'],
-    ['extractOrderNumber', 'filterOrdersByMonth', 'describeOrderSchema', 'diagnoseReport']
+    ['extractOrderNumber', 'filterOrdersByMonth', 'describeOrderSchema', 'diagnoseReport'],
+    ['buildOrdersRange', 'filterOrdersByRange', 'resolveArchiveYears', 'extractNextPageUrl'],
+    ['fetchOrdersFromTab', 'enrichOrdersWithProducts']
 ];
 const EXPORTS = EXPORT_GROUPS.flat();
 
